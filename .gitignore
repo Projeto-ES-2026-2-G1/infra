@@ -1,0 +1,19 @@
+# segredos e material sensível — nunca versionar
+secrets*.env
+*.env
+!*.example.env
+*.pem
+*.key
+*.p12
+core
+core.*
+*.core
+*.coredump
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+
+# artefatos locais
+*.log
+tmp/
