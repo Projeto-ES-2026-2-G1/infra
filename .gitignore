@@ -17,3 +17,4 @@ node_modules/
 # artefatos locais
 *.log
 tmp/
+app.jar
