@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Deploy da aplicação (Kustomize embutido no kubectl). Uso: scripts/deploy.sh [local|prod]
+set -euo pipefail
+
+ENV_NAME="${1:-${ENV:-prod}}"
+case "$ENV_NAME" in
+  local|prod) ;;
+  *) printf 'uso: %s [local|prod] (ou ENV=local|prod %s)\n' "$0" "$0" >&2; exit 2 ;;
+esac
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OVERLAY="$ROOT/k8s/overlays/$ENV_NAME"
+
+if [ -z "${KUBECTL:-}" ]; then
+  if command -v kubectl >/dev/null 2>&1; then
+    KUBECTL="kubectl"
+  elif command -v k3s >/dev/null 2>&1; then
+    KUBECTL="k3s kubectl"
+  else
+    printf 'erro: kubectl não encontrado (instale kubectl ou rode na VM com K3s)\n' >&2
+    exit 1
+  fi
+fi
+
+printf '[deploy] validando overlay %s\n' "$ENV_NAME"
+$KUBECTL kustomize "$OVERLAY" >/dev/null
+
+if ! $KUBECTL get namespace simplimei >/dev/null 2>&1; then
+  printf 'erro: namespace "simplimei" não existe. Crie com:\n  %s create namespace simplimei\n' "$KUBECTL" >&2
+  exit 1
+fi
+
+if ! $KUBECTL -n simplimei get secret simplimei-backend >/dev/null 2>&1; then
+  printf 'erro: secret "simplimei-backend" não existe. Crie com:\n  %s -n simplimei create secret generic simplimei-backend --from-env-file=<arquivo.env>\n' "$KUBECTL" >&2
+  exit 1
+fi
+
+printf '[deploy] aplicando overlay %s\n' "$ENV_NAME"
+$KUBECTL apply -k "$OVERLAY"
+
+printf '[deploy] aguardando rollout\n'
+$KUBECTL -n simplimei rollout status deploy/backend --timeout=180s
+
+printf '[deploy] ok: backend pronto no namespace simplimei (overlay %s)\n' "$ENV_NAME"
