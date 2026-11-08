@@ -23,4 +23,9 @@ Infraestrutura do SimpliMEI (Projeto-ES-2026-2-G1): bootstrap, CI/registry, k8s,
 
 `.github/workflows/backend-ci.yml` testa o `backend` (checkout read-only via secret `BACKEND_DEPLOY_KEY` ou `BACKEND_READ_TOKEN`) e publica a imagem em `ghcr.io/projeto-es-2026-2-g1/backend`: tags `dev`/`dev-<sha>` em pushes para `dev`, `main`/`main-<sha>` em pushes para `main`. Sem a credencial, o job emite aviso e pula o build (gate). Rebuild manual: `gh workflow run backend-ci.yml` (disponível após o workflow estar na branch padrão).
 
+## Bootstrap e deploy
+
+- Cluster (VM Ubuntu, como root): `sudo provision/bootstrap.sh` — instala o K3s pinado (`v1.37.2+k3s1`) e aguarda o nó Ready; idempotente.
+- Aplicação: `scripts/deploy.sh [local|prod]` — valida o overlay (`k8s/overlays/<env>`), aplica com Kustomize e aguarda o rollout. Exige o namespace `simplimei` e o secret `simplimei-backend` (`--from-env-file`, fora do Git).
+
 Acompanhamento das tarefas de infra: Projeto-ES-2026-2-G1/.github#56
