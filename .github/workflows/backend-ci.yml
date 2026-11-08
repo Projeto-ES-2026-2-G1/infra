@@ -1,0 +1,139 @@
+name: backend-ci
+
+on:
+  pull_request:
+    branches: [dev, main]
+    paths:
+      - .github/workflows/backend-ci.yml
+      - docker/**
+      - .dockerignore
+  push:
+    branches: [dev, main]
+    paths:
+      - .github/workflows/backend-ci.yml
+      - docker/**
+      - .dockerignore
+  workflow_dispatch:
+    inputs:
+      backend_ref:
+        description: Ref do repositório backend
+        default: main
+        required: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BACKEND_SSH: ${{ secrets.BACKEND_DEPLOY_KEY }}
+      BACKEND_TOKEN: ${{ secrets.BACKEND_READ_TOKEN }}
+      IMAGE: ghcr.io/projeto-es-2026-2-g1/backend
+    steps:
+      - name: Checkout infra
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Preflight (credencial do backend)
+        id: preflight
+        shell: bash
+        run: |
+          if [ -n "$BACKEND_SSH" ] || [ -n "$BACKEND_TOKEN" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=Credencial do backend ausente::Configure BACKEND_DEPLOY_KEY (deploy key read-only) ou BACKEND_READ_TOKEN (fine-grained PAT contents:read). O build do backend será pulado."
+          fi
+
+      - name: Checkout backend (deploy key)
+        if: steps.preflight.outputs.ready == 'true' && env.BACKEND_SSH != ''
+        uses: actions/checkout@v7
+        with:
+          repository: Projeto-ES-2026-2-G1/backend
+          ref: ${{ inputs.backend_ref || 'main' }}
+          path: backend
+          fetch-depth: 1
+          ssh-key: ${{ env.BACKEND_SSH }}
+
+      - name: Checkout backend (token)
+        if: steps.preflight.outputs.ready == 'true' && env.BACKEND_SSH == ''
+        uses: actions/checkout@v7
+        with:
+          repository: Projeto-ES-2026-2-G1/backend
+          ref: ${{ inputs.backend_ref || 'main' }}
+          path: backend
+          fetch-depth: 1
+          token: ${{ env.BACKEND_TOKEN }}
+
+      - name: Setup Java 21
+        if: steps.preflight.outputs.ready == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        if: steps.preflight.outputs.ready == 'true'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Testes e build (Gradle)
+        if: steps.preflight.outputs.ready == 'true'
+        working-directory: backend
+        run: ./gradlew build
+
+      - name: Prepara jar
+        if: steps.preflight.outputs.ready == 'true'
+        shell: bash
+        run: cp "$(find backend/build/libs -maxdepth 1 -name '*.jar' ! -name '*-plain.jar')" app.jar
+
+      - name: Setup Buildx
+        if: steps.preflight.outputs.ready == 'true'
+        uses: docker/setup-buildx-action@v4
+
+      - name: Login GHCR
+        if: steps.preflight.outputs.ready == 'true' && github.event_name == 'push'
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build e push da imagem
+        if: steps.preflight.outputs.ready == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: ${{ github.event_name == 'push' }}
+          provenance: false
+          platforms: linux/amd64
+          tags: |
+            type=raw,value=dev,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+            type=raw,value=main,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=sha,format=short,prefix=${{ github.ref_name }}-
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Resumo
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### backend-ci"
+            if [ "${{ steps.preflight.outputs.ready }}" = "true" ]; then
+              echo "- Pipeline completo executado."
+            else
+              echo "- **Credencial do backend ausente** — checkout, testes e build pulados."
+              echo "- Configure o secret \`BACKEND_DEPLOY_KEY\` ou \`BACKEND_READ_TOKEN\` e reexecute."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
