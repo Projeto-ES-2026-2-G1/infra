@@ -1,0 +1,21 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: backend-dev
+
+resources:
+  - ../../base
+
+images:
+  - name: backend
+    newName: ghcr.io/projeto-es-2026-2-g1/backend
+    newTag: dev
+
+patches:
+  - target:
+      kind: Ingress
+      name: backend
+    patch: |-
+      - op: replace
+        path: /spec/rules/0/host
+        value: backend.dev.local
