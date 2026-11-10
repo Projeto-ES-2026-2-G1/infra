@@ -4,6 +4,7 @@ kind: Kustomization
 namespace: backend-dev
 
 resources:
+  - namespace.yaml
   - ../../base
 
 images:
