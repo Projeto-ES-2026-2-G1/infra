@@ -22,13 +22,14 @@ echo "=== [validate-i9] provision namespace ==="
 "${KUBECTL[@]}" create namespace backend-dev --dry-run=client -o yaml | kubectl --context "${EXPECTED_CONTEXT}" apply -f -
 
 echo "=== [validate-i9] provision secret backend-db ==="
-DB_URL="${DB_URL:-jdbc:postgresql://localhost:5432/backend_local}"
-DB_USER="${DB_USER:-backend_user}"
-DB_PASS="${DB_PASS:-backend_pass_local}"
+if [[ -z "${DB_URL:-}" || -z "${DB_USER:-}" || -z "${DB_PASS:-}" ]]; then
+  echo "Erro: defina DB_URL (jdbc:postgresql://<host-alcançável-no-cluster>:5432/<db>), DB_USER e DB_PASS." >&2
+  exit 1
+fi
 "${KUBECTL[@]}" -n backend-dev create secret generic backend-db \
   --from-literal=url="${DB_URL}" \
-  --from-literal=user="${DB_USER}" \
-  --from-literal=pass="${DB_PASS}" \
+  --from-literal=username="${DB_USER}" \
+  --from-literal=password="${DB_PASS}" \
   --dry-run=client -o yaml | kubectl --context "${EXPECTED_CONTEXT}" apply -f -
 
 echo "=== [validate-i9] build/local image ==="
