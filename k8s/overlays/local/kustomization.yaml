@@ -15,8 +15,11 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Never
-  # local: dados efêmeros por design (emptyDir, sem PVC); volumeClaimTemplates
-  # é campo imutável — não aplicar VCT depois em cluster já com emptyDir.
+  # local: dados efêmeros por design (emptyDir, sem PVC). ATENÇÃO:
+  # spec.volumeClaimTemplates é imutável — aplicar local e prod sobre o MESMO
+  # cluster/namespace não é suportado em nenhuma direção (o apply é rejeitado).
+  # local e prod são ambientes distintos (máquina local vs VM de produção);
+  # para migrar entre eles, faça dump/restore dos dados e recrie o StatefulSet.
   - target:
       kind: StatefulSet
       name: postgres
