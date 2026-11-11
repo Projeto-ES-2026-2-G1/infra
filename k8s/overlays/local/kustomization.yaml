@@ -15,3 +15,16 @@ patches:
       - op: replace
         path: /spec/template/spec/containers/0/imagePullPolicy
         value: Never
+  # local: dados efêmeros por design (emptyDir, sem PVC); volumeClaimTemplates
+  # é campo imutável — não aplicar VCT depois em cluster já com emptyDir.
+  - target:
+      kind: StatefulSet
+      name: postgres
+    patch: |-
+      - op: remove
+        path: /spec/volumeClaimTemplates
+      - op: add
+        path: /spec/template/spec/volumes
+        value:
+          - name: data
+            emptyDir: {}

@@ -39,6 +39,7 @@ printf '[deploy] aplicando overlay %s\n' "$ENV_NAME"
 $KUBECTL apply -k "$OVERLAY"
 
 printf '[deploy] aguardando rollout\n'
+$KUBECTL -n simplimei rollout status statefulset/postgres --timeout=180s
 $KUBECTL -n simplimei rollout status deploy/backend --timeout=180s
 
 printf '[deploy] ok: backend pronto no namespace simplimei (overlay %s)\n' "$ENV_NAME"
