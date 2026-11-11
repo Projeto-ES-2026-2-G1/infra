@@ -19,6 +19,26 @@ spec:
     spec:
       securityContext:
         runAsNonRoot: true
+      initContainers:
+        - name: wait-for-postgres
+          image: busybox:1.36
+          command:
+            - sh
+            - -c
+            - "i=0; until nc -z postgres 5432; do i=$((i+1)); if [ \"$i\" -ge 60 ]; then echo 'timeout aguardando postgres'; exit 1; fi; echo 'waiting for postgres...'; sleep 2; done"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
       containers:
         - name: backend
           image: ghcr.io/projeto-es-2026-2-g1/backend:dev
