@@ -12,7 +12,6 @@ if [[ "${CURRENT_CONTEXT}" != "${EXPECTED_CONTEXT}" ]]; then
   exit 1
 fi
 
-IMAGE_LOCAL="backend:local"
 IMAGE_OVERLAY="ghcr.io/projeto-es-2026-2-g1/backend:dev"
 BACKEND_DIR="../backend"
 
