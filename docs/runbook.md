@@ -65,7 +65,61 @@ k3s kubectl -n simplimei create secret generic simplimei-backend \
 
 ## TLS / HTTPS
 
-_(a preencher)_
+HTTPS no ingress via cert-manager + CA interna: a root `simplimei-root-ca` vive no namespace `cert-manager` e o `ClusterIssuer` `simplimei-ca` emite o leaf para o host `simplimei.lan`, gravado no Secret `simplimei-tls` (namespace `simplimei`).
+
+1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os CRDs do cert-manager precisam existir antes de aplicar os recursos TLS, e o deploy cria o ingress cuja annotation dispara a emissão.
+2. Instalação (idempotente — pode reexecutar):
+
+```bash
+sudo provision/cert-manager.sh
+```
+
+3. Deploy — o ingress patchado com TLS (`simplimei.lan`, secret `simplimei-tls`, annotation `cert-manager.io/cluster-issuer: simplimei-ca`) faz o ingress-shim criar o `Certificate` e emitir o cert automaticamente:
+
+```bash
+scripts/deploy.sh prod
+```
+
+4. Verificar a emissão (o ingress-shim cria o `Certificate` com o mesmo nome do Secret TLS — `simplimei-tls` — por isso o recurso se chama assim e não `simplimei`):
+
+```bash
+k3s kubectl -n simplimei wait --for=condition=Ready certificate/simplimei-tls --timeout=120s
+```
+
+5. Distribuir a root ao time (extraída do Secret `simplimei-root-ca`) e instalar no cliente:
+
+```bash
+kubectl -n cert-manager get secret simplimei-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > simplimei-root-ca.crt
+```
+
+Confiança no cliente — Linux (trust store) ou por chamada (`curl`/`openssl`):
+
+```bash
+sudo cp simplimei-root-ca.crt /usr/local/share/ca-certificates/simplimei-root-ca.crt && sudo update-ca-certificates
+curl --cacert simplimei-root-ca.crt https://simplimei.lan/api/health
+```
+
+6. Smoke-test DE FORA da rede do cluster (hotspot/outro segmento), com `H=simplimei.lan` e a root exportada no passo 5 — DNS, porta, cadeia e validade:
+
+```bash
+export H=simplimei.lan
+dig +short A $H
+nc -vz $H 443
+openssl s_client -connect $H:443 -servername $H -CAfile simplimei-root-ca.crt </dev/null 2>&1 | grep 'Verify return code'
+openssl s_client -connect $H:443 -servername $H </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates -checkend 604800
+curl --cacert simplimei-root-ca.crt https://$H/api/health
+```
+
+`Verify return code` deve ser `0 (ok)` e `-checkend 604800` sai 0 (válido por mais de 7 dias). Nunca use `curl -k` como evidência — sem a root confiável, um MITM passaria no teste. Registrar na issue os outputs literais de issuer/notAfter/tls_verify.
+
+7. Troubleshoot: emissão travada ou renovando — ver `Certificate`/`Challenge` e logs do controlador (o leaf padrão tem validade de 90d e o cert-manager renova a 2/3 da vida, ~60d, sem intervenção):
+
+```bash
+k3s kubectl get certificate,challenges -A
+k3s kubectl logs -n cert-manager deploy/cert-manager
+```
+
+Se o cert não é emitido: confira a annotation `cert-manager.io/cluster-issuer` no ingress (`k3s kubectl -n simplimei get ingress -o yaml`) e se os CRDs existem (`k3s kubectl get clusterissuer`).
 
 ## Backup / Restore
 
