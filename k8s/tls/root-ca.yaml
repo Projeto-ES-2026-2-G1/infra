@@ -1,0 +1,18 @@
+# CA raiz interna (10 anos). Namespace explícito: o secret da CA vive no cert-manager.
+# Rede interna, sem domínio registrado — decisões em issue I11.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: simplimei-root-ca
+  namespace: cert-manager
+spec:
+  isCA: true
+  duration: 87600h  # 10 anos
+  commonName: SimpliMEI Internal Root CA
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  secretName: simplimei-root-ca
+  issuerRef:
+    name: selfsigned-bootstrap
+    kind: ClusterIssuer

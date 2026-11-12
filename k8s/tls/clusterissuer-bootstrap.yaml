@@ -1,0 +1,7 @@
+# Issuer bootstrap (auto-assinado): usado apenas para emitir o certificado da CA raiz.
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: selfsigned-bootstrap
+spec:
+  selfSigned: {}

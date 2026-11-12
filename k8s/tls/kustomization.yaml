@@ -1,0 +1,9 @@
+# ATENÇÃO: aplicar somente após o cert-manager estar instalado (provision/cert-manager.sh),
+# pois os CRDs do cert-manager (ClusterIssuer, Certificate) precisam existir no cluster.
+# Fora do base k8s/base de propósito: o build do base não deve exigir os CRDs.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - clusterissuer-bootstrap.yaml
+  - root-ca.yaml
+  - clusterissuer.yaml
