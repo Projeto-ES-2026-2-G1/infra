@@ -1,5 +1,4 @@
-# CA raiz interna (10 anos). Namespace explícito: o secret da CA vive no cert-manager.
-# Rede interna, sem domínio registrado — decisões em issue I11.
+# CA raiz interna (10 anos) — namespace explícito: ClusterIssuer resolve o secret no cluster-resource-namespace.
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
@@ -8,6 +7,11 @@ metadata:
 spec:
   isCA: true
   duration: 87600h  # 10 anos
+  renewal:
+    # root não renova sozinha: renovar geraria nova chave e NÃO reemitiria os
+    # leafs já emitidos (quebrando a confiança distribuída). Reemissão manual
+    # com cerimônia de redistribuição da root — ver runbook §TLS/HTTPS.
+    policy: Disabled
   commonName: SimpliMEI Internal Root CA
   privateKey:
     algorithm: ECDSA

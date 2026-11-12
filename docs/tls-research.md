@@ -116,6 +116,8 @@ Ingress: annotations `traefik.ingress.kubernetes.io/router.tls: "true"` + `route
 
 ## 5) Smoke-test HTTPS de fora da rede
 
+> Procedimento operacional oficial: runbook §TLS/HTTPS (`docs/runbook.md`) — esta seção é a justificativa do método (4 camadas, rede externa, sem `-k`).
+
 Validar em 4 camadas, rodando de **outra rede** (hotspot 4G — nunca de dentro da VM/LAN):
 
 ```bash
@@ -131,7 +133,7 @@ openssl s_client -connect $H:443 -servername $H </dev/null 2>/dev/null \
   | openssl x509 -noout -checkend 604800         # 3c) validade > 7 dias
 curl -sS -o /dev/null -w '%{http_code} tls_verify=%{ssl_verify_result}\n' \
   https://$H/api/health                          # 4) HTTPS real (verify=0 = passe)
-curl -sSI http://$H | head -3                    # 4b) espera 301/308 → https
+curl -sSI http://$H | head -3                    # 4b) ATENÇÃO: sem redirect por padrão (router também atende em web) — 200 em claro é esperado
 ```
 
 - `%{ssl_verify_result}=0` é o passe; `20`/`60` = cadeia/CA — **não** resolver com `-k`.
@@ -148,7 +150,7 @@ curl -sSI http://$H | head -3                    # 4b) espera 301/308 → https
 
 ## Recomendação final
 
-**Principal (sem domínio garantido)**: cert-manager + CA interna — TLS real no ingress, renovação automática, funciona sem domínio/porta 80/rede do time, e o upgrade para Let's Encrypt depois é trocar 1 annotation. Critérios de aceite: `kubectl get certificate` → `Ready=True`; `openssl s_client -CAfile root-ca.crt` → `Verify return code: 0 (ok)`; `notAfter` no futuro; `http://` → 308; `curl` sem `-k` com a root distribuída.
+**Principal (sem domínio garantido)**: cert-manager + CA interna — TLS real no ingress, renovação automática, funciona sem domínio/porta 80/rede do time, e o upgrade para Let's Encrypt depois é trocar 1 annotation. Critérios de aceite: `kubectl get certificate` → `Ready=True`; `openssl s_client -CAfile root-ca.crt` → `Verify return code: 0 (ok)`; `notAfter` no futuro; `curl` sem `-k` com a root distribuída (sem redirect HTTP→HTTPS por padrão: o router também atende em `web`; redirect exige middleware — escopo futuro).
 
 **Alternativo (quando houver exposição pública)**:
 1. IP público + 80/443 inbound → **Traefik ACME HTTP-01** com domínio próprio (25 linhas, sem CRDs).

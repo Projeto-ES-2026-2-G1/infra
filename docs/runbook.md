@@ -67,7 +67,7 @@ k3s kubectl -n simplimei create secret generic simplimei-backend \
 
 HTTPS no ingress via cert-manager + CA interna: a root `simplimei-root-ca` vive no namespace `cert-manager` e o `ClusterIssuer` `simplimei-ca` emite o leaf para o host `simplimei.lan`, gravado no Secret `simplimei-tls` (namespace `simplimei`).
 
-1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os CRDs do cert-manager precisam existir antes de aplicar os recursos TLS, e o deploy cria o ingress cuja annotation dispara a emissão.
+1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os recursos TLS só existem depois dos CRDs, e o deploy cria o ingress cuja annotation dispara a emissão (o deploy do ingress aplica sem cert-manager, mas sem TLS emitido).
 2. Instalação (idempotente — pode reexecutar):
 
 ```bash
@@ -89,7 +89,7 @@ k3s kubectl -n simplimei wait --for=condition=Ready certificate/simplimei-tls --
 5. Distribuir a root ao time (extraída do Secret `simplimei-root-ca`) e instalar no cliente:
 
 ```bash
-kubectl -n cert-manager get secret simplimei-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > simplimei-root-ca.crt
+k3s kubectl -n cert-manager get secret simplimei-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > simplimei-root-ca.crt
 ```
 
 Confiança no cliente — Linux (trust store) ou por chamada (`curl`/`openssl`):
@@ -99,7 +99,7 @@ sudo cp simplimei-root-ca.crt /usr/local/share/ca-certificates/simplimei-root-ca
 curl --cacert simplimei-root-ca.crt https://simplimei.lan/api/health
 ```
 
-6. Smoke-test DE FORA da rede do cluster (hotspot/outro segmento), com `H=simplimei.lan` e a root exportada no passo 5 — DNS, porta, cadeia e validade:
+6. Smoke-test DE FORA da rede do cluster (hotspot/outro segmento), com `H=simplimei.lan` e a root exportada no passo 5 — DNS, porta, cadeia e validade. Atenção: `simplimei.lan` não é DNS público — aponte a entrada no cliente de teste (`/etc/hosts` com o IP da VM, ou o DNS interno da rede); sem isso o passo 1 falha e não é problema de TLS:
 
 ```bash
 export H=simplimei.lan
@@ -119,7 +119,9 @@ k3s kubectl get certificate,challenges -A
 k3s kubectl logs -n cert-manager deploy/cert-manager
 ```
 
-Se o cert não é emitido: confira a annotation `cert-manager.io/cluster-issuer` no ingress (`k3s kubectl -n simplimei get ingress -o yaml`) e se os CRDs existem (`k3s kubectl get clusterissuer`).
+Se o cert não é emitido: confira a annotation `cert-manager.io/cluster-issuer` no ingress (`k3s kubectl -n simplimei get ingress -o yaml`) e se os CRDs existem (`k3s kubectl get clusterissuer`). Reemissão do leaf (o ingress-shim recria): `k3s kubectl -n simplimei delete certificate simplimei-tls`. A root não renova sozinha (`renewal.policy: Disabled` por decisão — renovar geraria nova chave sem reemitir os leafs): trocá-la exige reemitir a root, redistribuir o `.crt` e reemitir os leafs.
+
+Arquitetura e alternativas: `docs/tls-research.md` (por que CA interna vs Traefik ACME/Let's Encrypt). Nota: o `spec.tls` do ingress seleciona o certificado por SNI; a habilitação de TLS em si vem do default do chart Traefik do K3s (`websecure` com TLS ativo).
 
 ## Backup / Restore
 
