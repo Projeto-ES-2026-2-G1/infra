@@ -20,6 +20,18 @@ patches:
       kind: Ingress
       name: backend
     patch: |-
+      # Host da rede interna (sem domínio público) + TLS via CA interna (issue I11)
       - op: add
         path: /spec/rules/0/host
-        value: backend.simplimei.invalid
+        value: simplimei.lan
+      - op: add
+        path: /spec/tls
+        value:
+          - hosts:
+              - simplimei.lan
+            secretName: simplimei-tls
+      # Annotations é um mapa que não existe no base; add cria o mapa e a chave
+      - op: add
+        path: /metadata/annotations
+        value:
+          cert-manager.io/cluster-issuer: simplimei-ca
