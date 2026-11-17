@@ -139,7 +139,7 @@ curl -sSI http://$H | head -3                    # 4b) ATENÇÃO: sem redirect p
 - `%{ssl_verify_result}=0` é o passe; `20`/`60` = cadeia/CA — **não** resolver com `-k`.
 - `curl -k` nunca como evidência de aceite; ISRG Root X1 já vem no `ca-certificates` do Ubuntu.
 - Registrar na issue: `issuer=`, `notAfter=` e o output do `curl -w` literais.
-- Se a LAN for a única via de acesso, não é "de fora da rede" — usar hotspot.
+- "De fora da rede" neste ambiente = outra máquina da LAN que roteia até a VM (não a VM, não de dentro do cluster); hotspot/4G só se aplicarem quando houver exposição pública — hoje não há. Registrar essa redefinição como decisão na issue.
 
 ## 6) Alternativa sem ACME: self-signed / CA interna
 
@@ -150,7 +150,7 @@ curl -sSI http://$H | head -3                    # 4b) ATENÇÃO: sem redirect p
 
 ## Recomendação final
 
-**Principal (sem domínio garantido)**: cert-manager + CA interna — TLS real no ingress, renovação automática, funciona sem domínio/porta 80/rede do time, e o upgrade para Let's Encrypt depois é trocar 1 annotation. Critérios de aceite: `kubectl get certificate` → `Ready=True`; `openssl s_client -CAfile root-ca.crt` → `Verify return code: 0 (ok)`; `notAfter` no futuro; `curl` sem `-k` com a root distribuída (sem redirect HTTP→HTTPS por padrão: o router também atende em `web`; redirect exige middleware — escopo futuro).
+**Principal (sem domínio garantido)**: cert-manager + CA interna — TLS real no ingress, renovação automática, funciona sem domínio/porta 80/rede do time. O upgrade para Let's Encrypt depois é trocar a annotation **+ criar um `ClusterIssuer` ACME** (email, solver, staging→prod) e as pré-condições de rede/DNS do §3. Critérios de aceite: `kubectl get certificate` → `Ready=True`; `openssl s_client -CAfile root-ca.crt` → `Verify return code: 0 (ok)`; `notAfter` no futuro; `curl` sem `-k` com a root distribuída (sem redirect HTTP→HTTPS por padrão: o router também atende em `web`; redirect exige middleware — escopo futuro).
 
 **Alternativo (quando houver exposição pública)**:
 1. IP público + 80/443 inbound → **Traefik ACME HTTP-01** com domínio próprio (25 linhas, sem CRDs).
