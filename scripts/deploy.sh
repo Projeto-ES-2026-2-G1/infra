@@ -35,6 +35,13 @@ if ! $KUBECTL -n simplimei get secret simplimei-backend >/dev/null 2>&1; then
   exit 1
 fi
 
+# prod exige a CA interna instalada antes: sem o ClusterIssuer, o ingress sobe
+# sem Certificate e o Traefik serve o cert default self-signed (HTTPS quebra silenciosamente).
+if [ "$ENV_NAME" = "prod" ] && ! $KUBECTL get clusterissuer simplimei-ca >/dev/null 2>&1; then
+  printf 'erro: ClusterIssuer "simplimei-ca" não existe — rode provision/cert-manager.sh antes do deploy\n' >&2
+  exit 1
+fi
+
 printf '[deploy] aplicando overlay %s\n' "$ENV_NAME"
 $KUBECTL apply -k "$OVERLAY"
 
