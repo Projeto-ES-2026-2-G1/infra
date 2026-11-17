@@ -1,0 +1,7 @@
+# Não entra em k8s/base: exige os CRDs do cert-manager (instalados por provision/cert-manager.sh).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - clusterissuer-bootstrap.yaml
+  - root-ca.yaml
+  - clusterissuer.yaml

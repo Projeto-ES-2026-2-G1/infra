@@ -5,6 +5,9 @@ secrets*.env
 *.pem
 *.key
 *.p12
+# backup da CA interna (runbook §Backup) — material crítico, só fora do repo
+simplimei-root-ca.secret.yaml
+simplimei-root-ca.crt
 core
 core.*
 *.core

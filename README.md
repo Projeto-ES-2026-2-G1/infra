@@ -13,7 +13,7 @@ Infraestrutura do SimpliMEI (Projeto-ES-2026-2-G1): bootstrap, CI/registry, k8s,
 
 | Caminho | Conteúdo |
 |---|---|
-| `provision/` | bootstrap do servidor de produção |
+| `provision/` | bootstrap do servidor de produção + cert-manager/CA interna (`cert-manager.sh`) |
 | `.github/workflows/` | CI/registry da imagem do backend |
 | `k8s/` | manifests k8s base/overlays |
 | `scripts/` | operação: deploy, backup/restore |
