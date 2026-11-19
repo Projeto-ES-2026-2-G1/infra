@@ -46,6 +46,20 @@ else
   log "para recuperar depois: $RECOVER_CMD"
 fi
 
+# URL do webhook do Alertmanager: fora do Git, esperada via ALERT_WEBHOOK_URL.
+# Se o Secret já existe, preservamos o valor atual (reexecutar não sobrescreve).
+if $KUBECTL -n "$NS" get secret alertmanager-webhook >/dev/null 2>&1; then
+  log "secret alertmanager-webhook já existe — mantendo a URL atual"
+else
+  if [ -z "${ALERT_WEBHOOK_URL:-}" ]; then
+    die "secret alertmanager-webhook não existe e ALERT_WEBHOOK_URL não está definido. Crie com:\n  ALERT_WEBHOOK_URL=https://exemplo.com/webhook $0\nou diretamente:\n  $KUBECTL -n $NS create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook"
+  fi
+  log "gerando secret alertmanager-webhook (URL fora do Git)"
+  $KUBECTL -n "$NS" create secret generic alertmanager-webhook \
+    --from-literal=url="$ALERT_WEBHOOK_URL" \
+    --dry-run=client -o yaml | $KUBECTL apply -f -
+fi
+
 log "validando o render do kustomize"
 $KUBECTL kustomize "$ROOT/k8s/observability" >/dev/null
 
@@ -68,6 +82,9 @@ if grep -q "configmap/prometheus-config configured" <<<"$APPLY_OUT"; then
   $KUBECTL -n "$NS" rollout restart deploy/prometheus
 fi
 if grep -q "configmap/alertmanager-config configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart deploy/alertmanager
+fi
+if grep -q "secret/alertmanager-webhook configured" <<<"$APPLY_OUT"; then
   $KUBECTL -n "$NS" rollout restart deploy/alertmanager
 fi
 if grep -q "configmap/loki-config configured" <<<"$APPLY_OUT"; then
