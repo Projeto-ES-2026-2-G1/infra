@@ -21,9 +21,8 @@ Retenção: métricas 15 dias (limite adicional de 4 GB) em PVC de 10 Gi; logs 7
 ## Por que esta stack
 
 - **Logstash + OpenSearch** (alternativa sugerida na issue) foi descartado: JVM com heap de 1–2 GB só para o OpenSearch, mais Logstash, em uma VM de 4 vCPU/12 GB que também roda backend, Postgres, Traefik e cert-manager. Loki compartilha o Grafana e usa ~1/4 dos recursos.
-- **kube-prometheus-stack via Helm** traria Prometheus Operator, ServiceMonitors e ~10 CRDs para um cluster de 1 nó. Os 8 manifests nativos deste diretório cobrem o mesmo caso sem operador nem dependência de Helm no servidor.
+- **kube-prometheus-stack via Helm** traria Prometheus Operator, ServiceMonitors e ~10 CRDs para um cluster de 1 nó. Os manifests nativos deste diretório (7 componentes) cobrem o mesmo caso sem operador nem dependência de Helm no servidor.
 - **Promtail** (par natural do Loki) foi descartado por estar em fim de vida; Fluent Bit é o coletor recomendado e já era sugerido na issue.
-- **Traefik self-signed / cert manual** não fornecem alertas nem dashboards; o stack é o entregável, não apenas "ter TLS na UI".
 
 ## Arquitetura
 
@@ -31,10 +30,10 @@ Retenção: métricas 15 dias (limite adicional de 4 GB) em PVC de 10 Gi; logs 7
 pods (todos os namespaces) ── Fluent Bit (DaemonSet) ──► Loki :3100 ◄── Grafana :3000 (Ingress grafana.simplimei.lan)
 nó (hostNetwork) ──────────── node-exporter :9100 ─┐
 objetos k8s ─────────────── kube-state-metrics :8080 ├─► Prometheus :9090 ──► Alertmanager :9093
-cert-manager ────────────── :9402 ─────────────────┘         (regras)
+cert-manager (HTTP) ─────── :9402 ─────────────────┘         (regras)
 ```
 
-- Prometheus descobre pods com as annotations `prometheus.io/scrape: "true"`, `prometheus.io/port` e `prometheus.io/path` (job `kubernetes-pods`) — caminho pronto para o backend expor Actuator/Micrometer; hoje o backend não expõe métricas de aplicação, então a saúde dele vem do kube-state-metrics (réplicas/restarts).
+- Prometheus usa alvos estáticos (`node-exporter`, `kube-state-metrics` e `cert-manager`); métricas por pod (Actuator/Micrometer) ficam como follow-up quando o backend expuser `/metrics` — aí entram as annotations e o RBAC de service discovery.
 - O certificado do próprio Grafana usa a CA interna (annotation `cert-manager.io/cluster-issuer: simplimei-ca`); se o cert-manager não estiver instalado o Ingress sobe sem TLS emitido (aviso no script).
 - Alertmanager sem integração externa nesta entrega (UI em port-forward); webhook/e-mail é o ponto de extensão da I4 (resposta automatizada).
 
@@ -51,25 +50,27 @@ Regras em `k8s/observability/prometheus-config.yaml` (`rules.yml`):
 | NodeDiskFillingUp | projeção de disco cheio em 4h (janela de 6h) | 30m |
 | CertificateExpiringSoon | certificado expira em < 7 dias | 1h |
 | CertificateNotReady | `Certificate` com condição Ready=False | 15m |
-| TargetDown | node-exporter/kube-state-metrics/cert-manager fora | 5m |
+| TargetDown | node-exporter/kube-state-metrics/prometheus fora | 5m |
+| CertManagerTargetDown | scrape do cert-manager falhou (warning) | 5m |
 
 ## Limites conhecidos (aceitos nesta entrega)
 
 - **Sem HA**: 1 réplica de cada componente e PVC `local-path` preso ao nó — perder a VM perde o histórico (métricas/logs não são fonte de verdade; o backup do Postgres e da CA continuam sendo os críticos).
-- **Renovação/rotação não testadas** em ambiente real (mesma ressalva do TLS): Prometheus não tem rotação própria; Loki aplica retenção pelo compactor.
-- **Logs de aplicação sem parsing estruturado**: Fluent Bit envia a linha CRI com metadados de namespace/pod/container; JSON do backend é preservado na mensagem, mas não indexado campo a campo.
+- **Renovação/rotação de certificados não testadas** em ambiente real (mesma ressalva do TLS): o cert do Grafana é renovado pelo cert-manager (I11); a retenção configurada é aplicada pelo Prometheus (tempo/tamanho) e pelo compactor do Loki.
+- **Logs de aplicação sem parsing estruturado**: com `Merge_Log On` + `Keep_Log Off`, o JSON do backend é mesclado no registro e re-serializado; não vira campo indexado (as labels do Loki são apenas namespace/pod/container).
+- **Janela de perda de logs no restart**: a posição do tail fica em `emptyDir` (sobrevive a restart de container, não à recriação do pod); um rollout do Fluent Bit pode perder as linhas escritas durante a troca.
 - **Porta 80/443 do Grafana** dependem do Traefik do K3s (web/websecure), como o ingress da aplicação.
 
 ## Aceite (evidências para a issue)
 
 ```bash
 k3s kubectl -n observability get pods,pvc
-k3s kubectl -n observability get certificate grafana-tls
-# port-forward local e coleta:
+k3s kubectl -n observability get certificate grafana-tls   # só existe depois do §TLS
+# port-forward local (em outro terminal) e coleta:
 k3s kubectl -n observability port-forward svc/prometheus 9090:9090
 curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
 curl -s localhost:3100/ready          # após port-forward svc/loki 3100:3100
 curl -s localhost:3000/api/health     # após port-forward svc/grafana 3000:3000
 ```
 
-Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics` e `cert-manager` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível.
+Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics`, `cert-manager` e `prometheus` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível.

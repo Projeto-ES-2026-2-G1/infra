@@ -170,7 +170,7 @@ Stack no namespace `observability` (issue infra#1): Prometheus + Alertmanager + 
 1. Instalação (idempotente — pode reexecutar; depois do bootstrap e, para TLS no Grafana, do cert-manager):
 
 ```bash
-provision/observability.sh
+sudo provision/observability.sh   # ou defina KUBECONFIG com acesso ao cluster
 ```
 
 2. Na primeira execução o script gera a senha do usuário `admin` do Grafana e a imprime uma única vez (guardar no cofre do time). Recuperar depois:
@@ -189,20 +189,20 @@ k3s kubectl -n observability port-forward svc/grafana 3000:3000
 
 ```bash
 k3s kubectl -n observability get pods,pvc
-k3s kubectl -n observability get certificate grafana-tls
+k3s kubectl -n observability get certificate grafana-tls   # NotFound sem o §TLS instalado
 ```
 
 5. Verificação das métricas (targets que devem estar `up`; `cert-manager` só existe se o §TLS foi instalado):
 
 ```bash
-k3s kubectl -n observability port-forward svc/prometheus 9090:9090
+k3s kubectl -n observability port-forward svc/prometheus 9090:9090   # deixe em outro terminal
 curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
 ```
 
 6. Verificação dos logs (Loki pronto e streams chegando; consultas no Grafana → Explore → Loki):
 
 ```bash
-k3s kubectl -n observability port-forward svc/loki 3100:3100
+k3s kubectl -n observability port-forward svc/loki 3100:3100   # deixe em outro terminal
 curl -s localhost:3100/ready
 curl -sG localhost:3100/loki/api/v1/labels
 ```
@@ -213,10 +213,11 @@ curl -sG localhost:3100/loki/api/v1/labels
 k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
 ```
 
-8. Mudanças de configuração (scrape/regras/Alertmanager/dashboards): editar e aplicar (`provision/observability.sh`) e reiniciar o componente para recarregar (`prometheus` aceita `/-/reload`, mas o restart é o caminho uniforme):
+8. Mudanças de configuração (scrape/regras/Alertmanager/Loki/Fluent Bit/datasources): editar e rodar `sudo provision/observability.sh` — o script aplica e reinicia os componentes que leem config no boot. Dashboards JSON recarregam sozinhos em até 30s (`updateIntervalSeconds`), sem restart. Se precisar reiniciar manualmente:
 
 ```bash
-k3s kubectl -n observability rollout restart deployment/prometheus deployment/alertmanager deployment/grafana
+k3s kubectl -n observability rollout restart deployment/prometheus deployment/alertmanager deployment/loki deployment/grafana
+k3s kubectl -n observability rollout restart daemonset/fluent-bit
 ```
 
 9. Troubleshoot: pod não sobe ou dashboard/datasource ausente — logs dos componentes; painel vazio com `TargetDown` indica scrape quebrado (ver passo 5); "sem logs" no Loki, conferir o Fluent Bit e o volume `/var/log` do nó:
