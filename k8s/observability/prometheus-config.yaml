@@ -163,7 +163,7 @@ data:
               description: "O job {{ $labels.job }} ({{ $labels.instance }}) não responde há 5 minutos; métricas podem estar incompletas."
 
           - alert: CertManagerTargetDown
-            expr: up{job="cert-manager"} == 0 and on() kube_namespace_created{namespace="cert-manager"}
+            expr: up{job="cert-manager"} == 0 and on() kube_namespace_status_phase{namespace="cert-manager",phase="Active"} == 1
             for: 5m
             labels:
               severity: warning

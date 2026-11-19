@@ -210,8 +210,8 @@ curl -sG localhost:3100/loki/api/v1/labels
 7. Entrega e resposta a alertas (I4): o Alertmanager envia para o webhook do Secret `alertmanager-webhook` (criado pelo script a partir de `ALERT_WEBHOOK_URL`; sem ele o provision falha rápido com o comando exato). Matriz alerta→ação e limites: `docs/auto-remediation.md`. Teste de entrega e ações manuais:
 
 ```bash
-# criar o Secret (ou exportar ALERT_WEBHOOK_URL antes do provision)
-k3s kubectl -n observability create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook
+# criar o Secret (idempotente; ou exportar ALERT_WEBHOOK_URL antes do provision)
+k3s kubectl -n observability create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook --dry-run=client -o yaml | k3s kubectl apply -f -
 # alerta sintético (em outro terminal, com o port-forward abaixo rodando)
 k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
 curl -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \

@@ -34,16 +34,11 @@ data:
             send_resolved: true
 
     inhibit_rules:
-      - source_matchers:
-          - severity="critical"
-        target_matchers:
-          - severity="warning"
-        equal:
-          - alertname
-          - namespace
+      # Backend/Postgres fora mascaram restarts correlato; TargetDown fica fora:
+      # up{job} não tem label namespace, então equal:[namespace] nunca casaria.
       - source_matchers:
           - alertname=~"BackendUnavailable|PostgresUnavailable"
         target_matchers:
-          - alertname=~"PodCrashLooping|TargetDown"
+          - alertname="PodCrashLooping"
         equal:
           - namespace

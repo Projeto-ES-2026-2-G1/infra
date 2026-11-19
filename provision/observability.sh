@@ -47,17 +47,34 @@ else
 fi
 
 # URL do webhook do Alertmanager: fora do Git, esperada via ALERT_WEBHOOK_URL.
-# Se o Secret já existe, preservamos o valor atual (reexecutar não sobrescreve).
+# RESTART_AM=1 quando o Secret é criado ou tem a URL trocada (o Deployment lê no boot).
+RESTART_AM=0
 if $KUBECTL -n "$NS" get secret alertmanager-webhook >/dev/null 2>&1; then
-  log "secret alertmanager-webhook já existe — mantendo a URL atual"
+  if [ -n "${ALERT_WEBHOOK_URL:-}" ]; then
+    CUR_URL="$($KUBECTL -n "$NS" get secret alertmanager-webhook -o jsonpath='{.data.url}' | base64 -d)"
+    if [ "$CUR_URL" != "$ALERT_WEBHOOK_URL" ]; then
+      log "atualizando secret alertmanager-webhook (nova URL)"
+      $KUBECTL -n "$NS" create secret generic alertmanager-webhook \
+        --from-literal=url="$ALERT_WEBHOOK_URL" \
+        --dry-run=client -o yaml | $KUBECTL apply -f -
+      RESTART_AM=1
+    else
+      log "secret alertmanager-webhook já existe com a mesma URL — mantendo"
+    fi
+  else
+    log "secret alertmanager-webhook já existe — mantendo a URL atual (defina ALERT_WEBHOOK_URL para trocar)"
+  fi
 else
   if [ -z "${ALERT_WEBHOOK_URL:-}" ]; then
-    die "secret alertmanager-webhook não existe e ALERT_WEBHOOK_URL não está definido. Crie com:\n  ALERT_WEBHOOK_URL=https://exemplo.com/webhook $0\nou diretamente:\n  $KUBECTL -n $NS create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook"
+    log "crie o Secret com: ALERT_WEBHOOK_URL=https://exemplo.com/webhook $0"
+    log "ou diretamente: $KUBECTL -n $NS create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook"
+    die "secret alertmanager-webhook não existe e ALERT_WEBHOOK_URL não está definido"
   fi
   log "gerando secret alertmanager-webhook (URL fora do Git)"
   $KUBECTL -n "$NS" create secret generic alertmanager-webhook \
     --from-literal=url="$ALERT_WEBHOOK_URL" \
     --dry-run=client -o yaml | $KUBECTL apply -f -
+  RESTART_AM=1
 fi
 
 log "validando o render do kustomize"
@@ -84,7 +101,9 @@ fi
 if grep -q "configmap/alertmanager-config configured" <<<"$APPLY_OUT"; then
   $KUBECTL -n "$NS" rollout restart deploy/alertmanager
 fi
-if grep -q "secret/alertmanager-webhook configured" <<<"$APPLY_OUT"; then
+# O Secret é fora do Git e nunca aparece no output do apply -k: o restart aqui
+# usa a flag marcada no bloco do Secret (criação ou troca de URL).
+if [ "$RESTART_AM" = "1" ]; then
   $KUBECTL -n "$NS" rollout restart deploy/alertmanager
 fi
 if grep -q "configmap/loki-config configured" <<<"$APPLY_OUT"; then

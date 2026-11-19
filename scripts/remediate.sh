@@ -25,9 +25,9 @@ usage() {
   printf '       %s <ALERT> --yes\n' "$0"
   printf '\nALERT suportados:\n' >&2
   printf '  TargetDown/<deploy|ds>/<name>\n' >&2
-  printf '  CertificateExpired/<ns>/<name> | CertificateWillExpire/<ns>/<name>\n' >&2
-  printf '  DiskPressure | NodeDiskPressure | PVCAlmostFull | DiskFull\n' >&2
-  printf '  BackendRestartNeeded\n' >&2
+  printf '  CertificateNotReady/<ns>/<name>\n' >&2
+  printf '  NodeDiskFillingUp | NodeDiskLow\n' >&2
+  printf '  BackendUnavailable\n' >&2
   printf '\nRecusados: PostgresUnavailable, ações destrutivas, workloads fora de observability.\n' >&2
 }
 
@@ -70,17 +70,26 @@ done
 
 if $LIST; then
   cat <<'EOF'
-[remediate] matriz alerta → ação (allowlist estrita):
+[remediate] matriz alerta → ação (allowlist estrita, nomes iguais aos do Prometheus):
 
 Alerta                    Ação             Detalhe
 ------------------------- ---------------- --------------------------------------------------
 TargetDown/<kind>/<name>  target-restart   rollout restart de deploy|ds no namespace observability
-CertificateExpired/<...>  cert-reissue     delete do leaf Certificate; nunca ClusterIssuer/root
-DiskPressure              disk-report      somente leitura: df, pvc, eventos
-BackendRestartNeeded      backend-restart  NÃO executa — apenas orientação de procedimento
+CertificateNotReady/<ns>  cert-reissue     delete do leaf Certificate; nunca root/CA (ver guardas)
+NodeDiskFillingUp|Low     disk-report      somente leitura: nós, pvcs, eventos
+BackendUnavailable        backend-restart  NÃO executa — apenas orientação de procedimento
 PostgresUnavailable       RECUSADO         ação destrutiva; exige intervenção manual
 EOF
   exit 0
+fi
+
+# --plan é sempre dry-run: combinar com --yes é erro explícito.
+if $PLAN && $YES; then
+  die "--plan é sempre dry-run; remova --yes ou use '<ALERT> --yes' para executar"
+fi
+if $LIST && { $PLAN || $YES || [ -n "$ALERT" ]; }; then
+  usage >&2
+  exit 2
 fi
 
 if [ -z "$ALERT" ]; then
@@ -101,20 +110,23 @@ resolve_alert() {
       fi
       printf 'target-restart\tobservability\t%s/%s\n' "$kind" "$name"
       ;;
-    CertificateExpired/*|CertificateWillExpire/*)
+    CertificateNotReady/*)
       local rest ns name
       rest="${alert#*/}"
       ns="${rest%%/*}"
       name="${rest#*/}"
-      if [ -z "$ns" ] || [ -z "$name" ] || [ "$name" = "$rest" ]; then
-        die "formato esperado: <Alerta>/<ns>/<name>"
+      if [ -z "$ns" ] || [ -z "$name" ] || [ "$name" = "$rest" ] || [ "$name" != "${name%%/*}" ]; then
+        die "formato esperado: CertificateNotReady/<ns>/<name>"
       fi
       printf 'cert-reissue\t%s\t%s\n' "$ns" "$name"
       ;;
-    DiskPressure|NodeDiskPressure|PVCAlmostFull|DiskFull)
+    CertificateExpiringSoon)
+      die "CertificateExpiringSoon: nenhuma ação necessária (cert-manager renova a ~2/3 da vida)"
+      ;;
+    NodeDiskFillingUp|NodeDiskLow)
       printf 'disk-report\t-\t-\n'
       ;;
-    BackendRestartNeeded)
+    BackendUnavailable)
       printf 'backend-restart\t-\t-\n'
       ;;
     PostgresUnavailable)
@@ -154,14 +166,13 @@ run_cert_reissue() {
   if [ -z "$ns" ] || [ -z "$name" ]; then
     die "cert-reissue recusado: namespace/nome ausente"
   fi
-  case "$ns" in
-    clusterissuer|cluster-issuer|clusterissuers)
-      die "cert-reissue recusado: nunca delete ClusterIssuer/root ($ns/$name)"
-      ;;
-  esac
+  # Só namespaces de workload: a root CA (simplimei-root-ca) mora em cert-manager.
+  if [ "$ns" != "simplimei" ] && [ "$ns" != "observability" ]; then
+    die "cert-reissue recusado: namespace fora da allowlist (simplimei|observability): $ns"
+  fi
   case "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" in
-    *root*|*ca*|*clusterissuer*|*cluster-issuer*)
-      die "cert-reissue recusado: nunca delete certificado root/CA/ClusterIssuer ($name)"
+    *root*|*-ca|*clusterissuer*|*cluster-issuer*)
+      die "cert-reissue recusado: nunca delete certificado root/CA ($name)"
       ;;
   esac
   log "recuperação: delete do Certificate $ns/$name para forçar reemissão"
@@ -172,27 +183,29 @@ run_cert_reissue() {
 }
 
 run_disk_report() {
+  # Somente leitura e só via kubectl: nada executa no disco da máquina do operador.
   log "ação somente leitura: coletando diagnóstico de disco"
-  printf '%s\n' "df -h"
   printf '%s\n' "$KUBECTL get nodes -o custom-columns=NAME:.metadata.name --no-headers"
   printf '%s\n' "$KUBECTL get pvc -A"
-  printf '%s\n' "$KUBECTL get events -A --field-selector reason=FailedBinding,reason=FailedMount,reason=DiskPressure"
+  printf '%s\n' "$KUBECTL get events -A --field-selector reason=FailedBinding"
+  printf '%s\n' "$KUBECTL get events -A --field-selector reason=FailedMount"
+  printf '%s\n' "$KUBECTL get events -A --field-selector reason=DiskPressure"
   if $YES; then
-    log "uso de disco local:"
-    df -h || true
     log "relatório de nós:"
     $KUBECTL get nodes -o custom-columns=NAME:.metadata.name --no-headers
     log "relatório de PVCs:"
     $KUBECTL get pvc -A
-    log "eventos relevantes:"
-    $KUBECTL get events -A --field-selector reason=FailedBinding,reason=FailedMount,reason=DiskPressure || true
+    log "eventos relevantes (um reason por consulta: vírgula em field-selector é AND):"
+    $KUBECTL get events -A --field-selector reason=FailedBinding || true
+    $KUBECTL get events -A --field-selector reason=FailedMount || true
+    $KUBECTL get events -A --field-selector reason=DiskPressure || true
   fi
 }
 
 run_backend_restart() {
   log "backend-restart: NÃO executa nada"
   cat <<'EOF'
-[remediate] orientação para BackendRestartNeeded:
+[remediate] orientação para BackendUnavailable (sem execução automática):
 
 1. Verifique se o backend usa strategy Recreate ou tem 1 réplica:
      kubectl -n <ns> get deploy/<backend> -o jsonpath='{.spec.strategy.type}'

@@ -13,10 +13,10 @@ Zero componente novo. A I4 fecha a cadeia **Prometheus → Alertmanager → dest
 | BackendUnavailable | liveness `httpGet /api/health` recria pod travado (kubelet); ReplicaSet recria pod morto | `scripts/remediate.sh --plan BackendUnavailable` orienta; restart só manual |
 | PostgresUnavailable | liveness `pg_isready` recria container travado | notificar; o script **recusa** qualquer ação (risco de dados) |
 | PodCrashLooping | kubelet recria (backoff); causa é config/bug, não churn | notificar |
-| NodeMemoryHigh / NodeDiskFillingUp / NodeDiskLow | kubelet faz image GC e rotação de logs; retenção Prom 4GB/15d e Loki 7d | notificar; journal/volumes manual (`disk-report` é só leitura) |
+| NodeMemoryHigh / NodeDiskFillingUp / NodeDiskLow | kubelet faz image GC e rotação de logs; retenção Prom 4GB/15d e Loki 7d | notificar; journal/volumes manual (`remediate.sh --plan NodeDiskLow` é só leitura) |
 | CertificateExpiringSoon | cert-manager renova a ~2/3 da vida | só informativo |
-| CertificateNotReady | nada automático | notificar + `cert-reissue <ns>/<name>` (leaf only, nunca root) |
-| TargetDown / CertManagerTargetDown | probes nativas (liveness) + `rollout restart` via `remediate.sh --plan` | notificar |
+| CertificateNotReady | nada automático | notificar + `remediate.sh --plan CertificateNotReady/<ns>/<name>` (leaf only, nunca root) |
+| TargetDown / CertManagerTargetDown | probes nativas (liveness) + `remediate.sh --plan TargetDown/<deploy\|ds>/<name>` | notificar |
 | Watchdog | — | silêncio = alarme (pipeline de entrega morreu) |
 
 ## Limites conhecidos (aceitos nesta entrega)
