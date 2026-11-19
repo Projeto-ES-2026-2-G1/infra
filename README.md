@@ -13,9 +13,9 @@ Infraestrutura do SimpliMEI (Projeto-ES-2026-2-G1): bootstrap, CI/registry, k8s,
 
 | Caminho | Conteúdo |
 |---|---|
-| `provision/` | bootstrap do servidor de produção + cert-manager/CA interna (`cert-manager.sh`) |
+| `provision/` | bootstrap do servidor de produção + cert-manager/CA interna (`cert-manager.sh`) + stack de observabilidade (`observability.sh`) |
 | `.github/workflows/` | CI/registry da imagem do backend |
-| `k8s/` | manifests k8s base/overlays |
+| `k8s/` | manifests k8s base/overlays + TLS (`k8s/tls`) + observabilidade (`k8s/observability`) |
 | `scripts/` | operação: deploy, backup/restore |
 | `docs/runbook.md` | manual operacional |
 
@@ -29,3 +29,8 @@ Infraestrutura do SimpliMEI (Projeto-ES-2026-2-G1): bootstrap, CI/registry, k8s,
 - Aplicação: `scripts/deploy.sh [local|prod]` — valida o overlay (`k8s/overlays/<env>`), aplica com Kustomize e aguarda o rollout. Exige o namespace `simplimei` e o secret `simplimei-backend` (`--from-env-file`, fora do Git).
 
 Acompanhamento das tarefas de infra: Projeto-ES-2026-2-G1/.github#56
+
+## Observabilidade
+
+Stack de métricas, logs e dashboards (Prometheus, Alertmanager, Grafana, Loki, Fluent Bit) no namespace `observability`: `provision/observability.sh` aplica `k8s/observability` e imprime os acessos (o Secret `grafana-admin` é gerado uma única vez).
+Uso e recuperação de senha: `docs/runbook.md` §Observabilidade; dashboards e datasources: `docs/observability.md`.

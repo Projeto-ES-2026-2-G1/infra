@@ -1,0 +1,167 @@
+# Configuração do Prometheus: scrape alinhado a 30s e regras de alerta do SimpliMEI.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: observability
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 30s
+      evaluation_interval: 30s
+      external_labels:
+        cluster: simplimei
+
+    rule_files:
+      - /etc/prometheus/rules.yml
+
+    alerting:
+      alertmanagers:
+        - static_configs:
+            - targets:
+                - alertmanager:9093
+
+    scrape_configs:
+      - job_name: prometheus
+        static_configs:
+          - targets:
+              - localhost:9090
+
+      - job_name: node-exporter
+        static_configs:
+          - targets:
+              - node-exporter:9100
+
+      - job_name: kube-state-metrics
+        static_configs:
+          - targets:
+              - kube-state-metrics:8080
+
+      - job_name: cert-manager
+        # O manifesto canônico do cert-manager serve /metrics em HTTP na 9402;
+        # TLS só é habilitado com --metrics-tls-* (não usado neste cluster).
+        static_configs:
+          - targets:
+              - cert-manager.cert-manager.svc:9402
+  rules.yml: |
+    groups:
+      - name: simplimei
+        rules:
+          - alert: BackendUnavailable
+            expr: |
+              (
+                kube_deployment_status_replicas_available{namespace="simplimei",deployment="backend"}
+                < kube_deployment_spec_replicas{namespace="simplimei",deployment="backend"}
+              )
+              or
+              (
+                absent(kube_deployment_status_replicas_available{namespace="simplimei",deployment="backend"})
+                and on() kube_namespace_status_phase{namespace="simplimei",phase="Active"} == 1
+              )
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Backend do SimpliMEI sem réplicas disponíveis"
+              description: "O Deployment backend tem menos réplicas disponíveis que o desejado (ou sumiu do kube-state-metrics) há 2 minutos; a API está degradada ou fora do ar."
+
+          - alert: PostgresUnavailable
+            expr: |
+              (
+                kube_statefulset_status_replicas_ready{namespace="simplimei",statefulset="postgres"}
+                < kube_statefulset_replicas{namespace="simplimei",statefulset="postgres"}
+              )
+              or
+              (
+                absent(kube_statefulset_status_replicas_ready{namespace="simplimei",statefulset="postgres"})
+                and on() kube_namespace_status_phase{namespace="simplimei",phase="Active"} == 1
+              )
+            for: 2m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Postgres do SimpliMEI sem réplica pronta"
+              description: "O StatefulSet postgres tem menos réplicas prontas que o desejado (ou sumiu do kube-state-metrics) há 2 minutos; a API fica sem banco."
+
+          - alert: PodCrashLooping
+            expr: increase(kube_pod_container_status_restarts_total{namespace=~"simplimei|observability"}[10m]) > 3
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Pod reiniciando em loop"
+              description: "O pod {{ $labels.namespace }}/{{ $labels.pod }} (container {{ $labels.container }}) reiniciou mais de 3 vezes em 10 minutos."
+
+          - alert: NodeMemoryHigh
+            expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+            for: 10m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Memória do nó acima de 90%"
+              description: "Uso de memória do nó em {{ printf \"%.1f\" $value }}% por 10 minutos; risco de OOM killer."
+
+          - alert: NodeDiskFillingUp
+            expr: |
+              (
+                predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint="/"}[6h], 4*3600) < 0
+                and
+                node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint="/"}
+                  / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint="/"} < 0.20
+              )
+            for: 30m
+            labels:
+              severity: warning
+            annotations:
+              summary: "Disco raiz do nó enchendo"
+              description: "Pela tendência das últimas 6h, a raiz enche em menos de 4 horas; limpe logs/imagens."
+
+          - alert: NodeDiskLow
+            expr: |
+              node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint="/"}
+                / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs",mountpoint="/"} < 0.10
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Disco raiz com menos de 10% livre"
+              description: "O disco raiz do nó está abaixo de 10% livre; limpe logs/imagens ou aumente o volume."
+
+          - alert: CertificateExpiringSoon
+            expr: (certmanager_certificate_expiration_timestamp_seconds - time()) < 7 * 24 * 3600
+            for: 1h
+            labels:
+              severity: warning
+            annotations:
+              summary: "Certificado expira em menos de 7 dias"
+              description: "O certificado {{ $labels.namespace }}/{{ $labels.name }} expira em menos de 7 dias; verifique a renovação."
+
+          - alert: CertificateNotReady
+            expr: certmanager_certificate_ready_status{condition="False"} == 1
+            for: 15m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Certificado do cert-manager não está pronto"
+              description: "O certificado {{ $labels.namespace }}/{{ $labels.name }} está com Ready=False há 15 minutos."
+
+          - alert: TargetDown
+            expr: up{job=~"node-exporter|kube-state-metrics|prometheus"} == 0
+            for: 5m
+            labels:
+              severity: critical
+            annotations:
+              summary: "Target de métricas fora do ar"
+              description: "O job {{ $labels.job }} ({{ $labels.instance }}) não responde há 5 minutos; métricas podem estar incompletas."
+
+          - alert: CertManagerTargetDown
+            expr: up{job="cert-manager"} == 0
+            for: 5m
+            labels:
+              severity: warning
+            annotations:
+              summary: "cert-manager sem métricas"
+              description: "O scrape do cert-manager falhou há 5 minutos (ou o cert-manager não está instalado); os alertas de certificado podem estar cegos."

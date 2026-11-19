@@ -163,6 +163,73 @@ k3s kubectl -n cert-manager get secret simplimei-root-ca -o yaml > simplimei-roo
 # copie para o mesmo cofre offline do arquivo .env do backend; nunca distribua este arquivo a clientes
 ```
 
+## Observabilidade
+
+Stack no namespace `observability` (issue infra#1): Prometheus + Alertmanager + Grafana para métricas/alertas e Fluent Bit + Loki para logs. Arquitetura, versões, retenção e limites: `docs/observability.md`.
+
+1. Instalação (idempotente — pode reexecutar; depois do bootstrap e, para TLS no Grafana, do cert-manager):
+
+```bash
+sudo provision/observability.sh   # ou defina KUBECONFIG com acesso ao cluster
+```
+
+2. Na primeira execução o script gera a senha do usuário `admin` do Grafana e a imprime uma única vez (guardar no cofre do time). Recuperar depois:
+
+```bash
+k3s kubectl -n observability get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+3. Acesso do time: `https://grafana.simplimei.lan` em outra máquina da LAN (entrada em `/etc/hosts` + root CA instalada — §TLS/HTTPS, passo 5). Alternativa local (sem DNS):
+
+```bash
+k3s kubectl -n observability port-forward svc/grafana 3000:3000
+```
+
+4. Verificação da stack (pods, PVCs e certificado do Grafana):
+
+```bash
+k3s kubectl -n observability get pods,pvc
+k3s kubectl -n observability get certificate grafana-tls   # NotFound sem o §TLS instalado
+```
+
+5. Verificação das métricas (targets que devem estar `up`; `cert-manager` só existe se o §TLS foi instalado):
+
+```bash
+k3s kubectl -n observability port-forward svc/prometheus 9090:9090   # deixe em outro terminal
+curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
+```
+
+6. Verificação dos logs (Loki pronto e streams chegando; consultas no Grafana → Explore → Loki):
+
+```bash
+k3s kubectl -n observability port-forward svc/loki 3100:3100   # deixe em outro terminal
+curl -s localhost:3100/ready
+curl -sG localhost:3100/loki/api/v1/labels
+```
+
+7. Alertas: regras em `k8s/observability/prometheus-config.yaml` (`rules.yml`); a UI do Alertmanager serve para inspeção/silence — ainda sem envio externo (a integração entra na issue I4):
+
+```bash
+k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
+```
+
+8. Mudanças de configuração (scrape/regras/Alertmanager/Loki/Fluent Bit/datasources): editar e rodar `sudo provision/observability.sh` — o script aplica e reinicia só os componentes cuja config mudou. Dashboards JSON recarregam sozinhos em até 30s (`updateIntervalSeconds`), sem restart. Se precisar reiniciar manualmente:
+
+```bash
+k3s kubectl -n observability rollout restart deployment/prometheus deployment/alertmanager deployment/loki deployment/grafana
+k3s kubectl -n observability rollout restart daemonset/fluent-bit
+```
+
+9. Troubleshoot: pod não sobe ou dashboard/datasource ausente — logs dos componentes; painel vazio com `TargetDown` indica scrape quebrado (ver passo 5); "sem logs" no Loki, conferir o Fluent Bit e o volume `/var/log` do nó:
+
+```bash
+k3s kubectl -n observability logs ds/fluent-bit --tail=50
+k3s kubectl -n observability logs deployment/grafana --tail=50
+k3s kubectl -n observability logs deployment/prometheus --tail=50
+```
+
+10. Disco: a retenção protege o volume do nó (Prometheus 4 GB/15d; Loki 7d/compactor). Se o disco encher, o primeiro sintoma é o Loki/Prometheus reiniciando — ver `k3s kubectl -n observability get pvc` e os eventos do pod antes de aumentar os PVCs (a StorageClass `local-path` não expande).
+
 ## Operação (restart, logs, monitoramento, incidentes)
 
 _(a preencher)_
