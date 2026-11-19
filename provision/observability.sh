@@ -64,11 +64,21 @@ printf '%s\n' "$APPLY_OUT"
 # O restart é por config alterada ("configured" no output do apply): reexecutar sem
 # mudança não derruba nada — importante para o Fluent Bit, cujo DB de posição do
 # tail fica em emptyDir e se perde a cada recriação do pod.
-echo "$APPLY_OUT" | grep -q "configmap/prometheus-config configured" && $KUBECTL -n "$NS" rollout restart deploy/prometheus || true
-echo "$APPLY_OUT" | grep -q "configmap/alertmanager-config configured" && $KUBECTL -n "$NS" rollout restart deploy/alertmanager || true
-echo "$APPLY_OUT" | grep -q "configmap/loki-config configured" && $KUBECTL -n "$NS" rollout restart deploy/loki || true
-echo "$APPLY_OUT" | grep -q "configmap/fluent-bit-config configured" && $KUBECTL -n "$NS" rollout restart ds/fluent-bit || true
-echo "$APPLY_OUT" | grep -q "configmap/grafana-datasources configured" && $KUBECTL -n "$NS" rollout restart deploy/grafana || true
+if grep -q "configmap/prometheus-config configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart deploy/prometheus
+fi
+if grep -q "configmap/alertmanager-config configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart deploy/alertmanager
+fi
+if grep -q "configmap/loki-config configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart deploy/loki
+fi
+if grep -q "configmap/fluent-bit-config configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart ds/fluent-bit
+fi
+if grep -Eq "configmap/grafana-(datasources|dashboards-config) configured" <<<"$APPLY_OUT"; then
+  $KUBECTL -n "$NS" rollout restart deploy/grafana
+fi
 
 log "aguardando rollout (timeout 300s; 600s no Grafana)"
 for target in deploy/prometheus deploy/alertmanager deploy/loki \

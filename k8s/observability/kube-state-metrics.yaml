@@ -1,5 +1,6 @@
-# kube-state-metrics v2.20.0 — conjunto canônico do repo upstream, só com namespace/labels
-# ajustados para o observability e resources definidos.
+# kube-state-metrics v2.20.0 — RBAC/coleta enxutos: só os recursos consumidos
+# pelas regras e dashboards (deployments, statefulsets, pods, namespaces e
+# base de nós/PVCs); sem leitura de Secrets do cluster.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -26,7 +27,6 @@ rules:
       - ""
     resources:
       - configmaps
-      - secrets
       - nodes
       - pods
       - services
@@ -194,6 +194,8 @@ spec:
       containers:
         - name: kube-state-metrics
           image: registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.20.0
+          args:
+            - --resources=cronjobs,daemonsets,deployments,endpoints,ingresses,jobs,namespaces,nodes,persistentvolumeclaims,persistentvolumes,pods,replicasets,services,statefulsets
           ports:
             - name: http-metrics
               containerPort: 8080
