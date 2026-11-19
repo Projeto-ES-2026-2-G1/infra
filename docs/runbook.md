@@ -207,10 +207,18 @@ curl -s localhost:3100/ready
 curl -sG localhost:3100/loki/api/v1/labels
 ```
 
-7. Alertas: regras em `k8s/observability/prometheus-config.yaml` (`rules.yml`); a UI do Alertmanager serve para inspeção/silence — ainda sem envio externo (a integração entra na issue I4):
+7. Entrega e resposta a alertas (I4): o Alertmanager envia para o webhook do Secret `alertmanager-webhook` (criado pelo script a partir de `ALERT_WEBHOOK_URL`; sem ele o provision falha rápido com o comando exato). Matriz alerta→ação e limites: `docs/auto-remediation.md`. Teste de entrega e ações manuais:
 
 ```bash
+# criar o Secret (ou exportar ALERT_WEBHOOK_URL antes do provision)
+k3s kubectl -n observability create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook
+# alerta sintético (em outro terminal, com o port-forward abaixo rodando)
 k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
+curl -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \
+  -d '[{"labels":{"alertname":"TesteI4","severity":"critical"},"annotations":{"summary":"teste I4"},"endsAt":"2030-01-01T00:00:00Z"}]'
+# resposta manual allowlistada (dry-run por padrão; --yes para mutar)
+scripts/remediate.sh --list
+scripts/remediate.sh --plan TargetDown/deploy/prometheus
 ```
 
 8. Mudanças de configuração (scrape/regras/Alertmanager/Loki/Fluent Bit/datasources): editar e rodar `sudo provision/observability.sh` — o script aplica e reinicia só os componentes cuja config mudou. Dashboards JSON recarregam sozinhos em até 30s (`updateIntervalSeconds`), sem restart. Se precisar reiniciar manualmente:
