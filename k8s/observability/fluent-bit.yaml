@@ -125,6 +125,13 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
             failureThreshold: 3
+          # Nunca /api/v1/health no liveness: Loki fora geraria restart-loop e perderia o tail.db do emptyDir.
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            failureThreshold: 3
           resources:
             requests:
               cpu: 10m
