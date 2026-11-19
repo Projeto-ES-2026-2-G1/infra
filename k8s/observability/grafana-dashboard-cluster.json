@@ -530,9 +530,9 @@
             "uid": "prometheus"
           },
           "editorMode": "code",
-          "expr": "(certmanager_certificate_expiration_timestamp_seconds{name=\"simplimei-tls\"} - time()) / 86400",
+          "expr": "(min by (namespace, name) (certmanager_certificate_expiration_timestamp_seconds) - time()) / 86400",
           "instant": true,
-          "legendFormat": "dias",
+          "legendFormat": "{{namespace}}/{{name}}",
           "range": false,
           "refId": "A"
         }

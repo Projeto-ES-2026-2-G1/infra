@@ -3,7 +3,7 @@ kind: Kustomization
 namespace: observability
 resources:
   - namespace.yaml
-  - prometheus-rbac.yaml
+  - prometheus-sa.yaml
   - prometheus-config.yaml
   - prometheus.yaml
   - alertmanager-config.yaml

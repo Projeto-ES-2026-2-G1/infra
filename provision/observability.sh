@@ -14,7 +14,7 @@ if [ -z "${KUBECONFIG:-}" ] && [ -f /etc/rancher/k3s/k3s.yaml ]; then
   export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 fi
 
-# Mesmo padrão de scripts/deploy.sh: KUBECTL env > kubectl > k3s kubectl (sem exigir root).
+# Mesmo padrão de scripts/deploy.sh: KUBECTL env > kubectl > k3s kubectl.
 if [ -z "${KUBECTL:-}" ]; then
   if command -v kubectl >/dev/null 2>&1; then
     KUBECTL="kubectl"
@@ -57,6 +57,13 @@ fi
 
 log "aplicando k8s/observability (kustomize)"
 $KUBECTL apply -k "$ROOT/k8s/observability"
+
+# Os ConfigMaps não têm hash no nome e os componentes leem a config só no boot:
+# sem restart, reexecutar o script deixaria o pod antigo servindo a config antiga
+# e o rollout status abaixo reportaria sucesso sem a mudança estar ativa.
+log "reiniciando componentes para aplicar a configuração"
+$KUBECTL -n "$NS" rollout restart deploy/prometheus deploy/alertmanager deploy/loki deploy/grafana
+$KUBECTL -n "$NS" rollout restart ds/fluent-bit
 
 log "aguardando rollout (timeout 300s; 600s no Grafana)"
 for target in deploy/prometheus deploy/alertmanager deploy/loki \

@@ -38,10 +38,17 @@ spec:
             # Retenção 15d/4GB: cobre o histórico dos dashboards sem estourar o disco da VM.
             - --storage.tsdb.retention.time=15d
             - --storage.tsdb.retention.size=4GB
-            - --web.enable-lifecycle
           ports:
             - name: http
               containerPort: 9090
+          # Replay do WAL (até 4 GB) pode demorar mais que a liveness aguenta;
+          # o startupProbe cobre o boot sem reiniciar o processo no meio.
+          startupProbe:
+            httpGet:
+              path: /-/ready
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /-/ready

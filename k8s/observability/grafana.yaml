@@ -93,22 +93,27 @@ spec:
               value: /var/lib/grafana/dashboards/grafana-dashboard-cluster.json
             - name: GF_SERVER_SERVE_FROM_SUB_PATH
               value: "false"
-          # Grafana 13 tem boot lento (migrações sqlite + 49 plugins); delays
-          # generosos para não matar o container antes de acordar.
+          # Grafana 13 tem boot lento (migrações sqlite + plugins). O startupProbe
+          # cobre até 5 minutos; readiness/liveness só começam depois que ele passa.
+          startupProbe:
+            httpGet:
+              path: /api/health
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
           readinessProbe:
             httpGet:
               path: /api/health
               port: http
-            initialDelaySeconds: 60
             periodSeconds: 10
-            failureThreshold: 12
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /api/health
               port: http
-            initialDelaySeconds: 180
+            initialDelaySeconds: 30
             periodSeconds: 30
-            failureThreshold: 6
+            failureThreshold: 3
           resources:
             requests:
               cpu: 50m

@@ -1,0 +1,11 @@
+# O Prometheus usa apenas alvos estáticos (node-exporter, kube-state-metrics e
+# cert-manager) e não acessa a API do Kubernetes; não precisa de RBAC.
+# Service discovery de pods entra junto com as métricas do backend (follow-up).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: prometheus
+    app.kubernetes.io/part-of: observability

@@ -58,6 +58,8 @@ data:
     [INPUT]
         Name tail
         Path /var/log/containers/*.log
+        # Posição persistida em emptyDir: restart de container não relê o arquivo do zero.
+        DB /fluent-bit/db/tail.db
         multiline.parser cri
         Tag kube.*
         Mem_Buf_Limit 50MB
@@ -134,6 +136,8 @@ spec:
               mountPath: /fluent-bit/etc/fluent-bit.conf
               subPath: fluent-bit.conf
               readOnly: true
+            - name: db
+              mountPath: /fluent-bit/db
       volumes:
         - name: varlog
           hostPath:
@@ -142,3 +146,5 @@ spec:
         - name: config
           configMap:
             name: fluent-bit-config
+        - name: db
+          emptyDir: {}
