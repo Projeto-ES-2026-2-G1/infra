@@ -58,6 +58,8 @@ data:
     [INPUT]
         Name tail
         Path /var/log/containers/*.log
+        # Ignora os logs do próprio coletor: sem isso, falha do Loki gera retry em loop que se auto-ingere.
+        Exclude_Path /var/log/containers/fluent-bit-*_observability_*.log
         # Posição persistida em emptyDir: restart de container não relê o arquivo do zero.
         DB /fluent-bit/db/tail.db
         multiline.parser cri
@@ -72,6 +74,9 @@ data:
         Keep_Log Off
         K8S-Logging.Parser On
         K8S-Logging.Exclude On
+        # O corpo já leva o que importa; labels/annotations inteiras do pod só inflam a linha.
+        Labels Off
+        Annotations Off
 
     [OUTPUT]
         Name loki
@@ -80,6 +85,9 @@ data:
         Port 3100
         Labels job=fluent-bit,namespace=$kubernetes['namespace_name'],pod=$kubernetes['pod_name'],container=$kubernetes['container_name']
         Auto_Kubernetes_Labels Off
+        # Remove o envelope do k8s do corpo (pod_id, imagem, stream etc. já estão fora da linha útil).
+        Remove_Keys kubernetes,stream,time,_p
+        Line_Format json
 ---
 apiVersion: apps/v1
 kind: DaemonSet

@@ -56,14 +56,19 @@ if ! $KUBECTL get clusterissuer simplimei-ca >/dev/null 2>&1; then
 fi
 
 log "aplicando k8s/observability (kustomize)"
-$KUBECTL apply -k "$ROOT/k8s/observability"
+APPLY_OUT="$($KUBECTL apply -k "$ROOT/k8s/observability" 2>&1)"
+printf '%s\n' "$APPLY_OUT"
 
 # Os ConfigMaps não têm hash no nome e os componentes leem a config só no boot:
-# sem restart, reexecutar o script deixaria o pod antigo servindo a config antiga
-# e o rollout status abaixo reportaria sucesso sem a mudança estar ativa.
-log "reiniciando componentes para aplicar a configuração"
-$KUBECTL -n "$NS" rollout restart deploy/prometheus deploy/alertmanager deploy/loki deploy/grafana
-$KUBECTL -n "$NS" rollout restart ds/fluent-bit
+# sem restart após um UPDATE, o rollout status reportaria sucesso com a config antiga.
+# O restart é por config alterada ("configured" no output do apply): reexecutar sem
+# mudança não derruba nada — importante para o Fluent Bit, cujo DB de posição do
+# tail fica em emptyDir e se perde a cada recriação do pod.
+echo "$APPLY_OUT" | grep -q "configmap/prometheus-config configured" && $KUBECTL -n "$NS" rollout restart deploy/prometheus || true
+echo "$APPLY_OUT" | grep -q "configmap/alertmanager-config configured" && $KUBECTL -n "$NS" rollout restart deploy/alertmanager || true
+echo "$APPLY_OUT" | grep -q "configmap/loki-config configured" && $KUBECTL -n "$NS" rollout restart deploy/loki || true
+echo "$APPLY_OUT" | grep -q "configmap/fluent-bit-config configured" && $KUBECTL -n "$NS" rollout restart ds/fluent-bit || true
+echo "$APPLY_OUT" | grep -q "configmap/grafana-datasources configured" && $KUBECTL -n "$NS" rollout restart deploy/grafana || true
 
 log "aguardando rollout (timeout 300s; 600s no Grafana)"
 for target in deploy/prometheus deploy/alertmanager deploy/loki \

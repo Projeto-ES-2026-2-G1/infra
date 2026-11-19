@@ -14,7 +14,7 @@
       },
       "gridPos": {
         "h": 16,
-        "w": 12,
+        "w": 18,
         "x": 0,
         "y": 0
       },
@@ -27,7 +27,7 @@
         "showLabels": false,
         "showTime": true,
         "sortOrder": "Descending",
-        "wrapLines": false
+        "wrapLines": true
       },
       "targets": [
         {
@@ -55,6 +55,7 @@
             "mode": "thresholds"
           },
           "mappings": [],
+          "noValue": "0",
           "thresholds": {
             "mode": "absolute",
             "steps": [
@@ -78,8 +79,8 @@
       },
       "gridPos": {
         "h": 8,
-        "w": 12,
-        "x": 12,
+        "w": 6,
+        "x": 18,
         "y": 0
       },
       "id": 2,

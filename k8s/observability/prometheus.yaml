@@ -21,7 +21,6 @@ spec:
         app.kubernetes.io/name: prometheus
         app.kubernetes.io/part-of: observability
     spec:
-      serviceAccountName: prometheus
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

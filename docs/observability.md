@@ -45,9 +45,10 @@ Regras em `k8s/observability/prometheus-config.yaml` (`rules.yml`):
 |---|---|---|
 | BackendUnavailable | Deployment `simplimei/backend` sem réplica disponível | 2m |
 | PostgresUnavailable | StatefulSet `simplimei/postgres` sem réplica pronta | 2m |
-| PodCrashLooping | > 3 restarts de container em 10m no namespace `simplimei` | 5m |
+| PodCrashLooping | > 3 restarts de container em 10m (`simplimei`/`observability`) | 5m |
 | NodeMemoryHigh | memória do nó > 90% | 10m |
-| NodeDiskFillingUp | projeção de disco cheio em 4h (janela de 6h) | 30m |
+| NodeDiskFillingUp | projeção de disco cheio em 4h com < 20% livre (janela de 6h) | 30m |
+| NodeDiskLow | disco raiz com < 10% livre | 5m |
 | CertificateExpiringSoon | certificado expira em < 7 dias | 1h |
 | CertificateNotReady | `Certificate` com condição Ready=False | 15m |
 | TargetDown | node-exporter/kube-state-metrics/prometheus fora | 5m |
