@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       backend_ref:
-        description: Ref do repositório backend (vazio = segue a branch que disparou)
+        description: Ref do repositório backend (vazio = 'dev'; backend tem código real só em dev)
         default: ''
         required: false
 
