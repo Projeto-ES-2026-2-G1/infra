@@ -324,4 +324,25 @@ k3s kubectl -n observability logs deployment/prometheus --tail=50
 
 ## Operação (restart, logs, monitoramento, incidentes)
 
-_(a preencher)_
+_(procedimento de restart testado em K3s `v1.37.2+k3s1` efêmero: `rollout restart` → `rollout status` OK, pod novo `Running 1/1`, logs acessíveis; evidências na issue Projeto-ES-2026-2-G1/.github#22)_
+
+### Restart do backend
+
+1. `k3s kubectl -n simplimei rollout restart deployment/backend`
+2. `k3s kubectl -n simplimei rollout status deployment/backend --timeout=180s` — só retorna quando o pod novo está Ready (o antigo desliga depois).
+3. Verificação: `k3s kubectl -n simplimei get pods -l app=backend` (novo `Running 1/1`, antigo some após `Terminating`).
+
+### Logs
+
+- `k3s kubectl -n simplimei logs deployment/backend --tail=100 -f` (tempo real)
+- Pod que caiu: `k3s kubectl -n simplimei logs -l app=backend --previous --tail=100`
+
+### Monitoramento
+
+- `k3s kubectl -n simplimei get pods,svc,ingress` e `k3s kubectl get nodes`
+- Métricas/dashboards: `docs/observability.md` (Grafana); alertas: `docs/auto-remediation.md`
+
+### Incidentes
+
+- Backend fora do ar: pods → logs → `rollout restart`; se persistir, volte a imagem anterior com `k3s kubectl -n simplimei rollout undo deployment/backend`.
+- Postgres: rotação de credenciais (§Banco de dados) e dump/restore (§Backup / Restore).
