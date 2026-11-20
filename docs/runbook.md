@@ -164,7 +164,7 @@ tail -n 20 /var/log/postgres-backup.log
 sudo BACKUP_REMOTE=user@host:/path/backups scripts/backup-postgres.sh
 ```
 
-5. Restore guiado (dry-run por padrão; `--yes` executa; faz pre-backup salvo `--no-pre-backup`):
+5. Restore guiado (dry-run por padrão; `--yes` executa; faz pre-backup salvo `--no-pre-backup`; recusa com backend vivo salvo `--allow-live-backend`):
 
 ```bash
 sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql

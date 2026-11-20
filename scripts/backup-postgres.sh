@@ -59,6 +59,11 @@ case "$RETENTION" in
   ''|*[!0-9]*) die "RETENTION deve ser um número inteiro positivo (recebido: '$RETENTION')" ;;
 esac
 [ "$RETENTION" -ge 1 ] || die "RETENTION deve ser >= 1 (recebido: $RETENTION)"
+RETENTION=$((10#$RETENTION))
+
+case "$BACKUP_PREFIX" in
+  ''|*[!A-Za-z0-9._-]*) die "BACKUP_PREFIX deve ser um basename simples (letras, dígitos, ponto, _ e -; recebido: '$BACKUP_PREFIX')" ;;
+esac
 
 if [ -z "${KUBECONFIG:-}" ] && [ -f /etc/rancher/k3s/k3s.yaml ]; then
   export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
@@ -101,9 +106,13 @@ if [ "${USAGE_PCT:-0}" -ge 80 ]; then
 fi
 
 LOCKFILE="$BACKUP_DIR/.backup-postgres.lock"
-exec 200>"$LOCKFILE"
-if ! flock -n 200; then
-  die "outro backup já está em execução (lock: $LOCKFILE); aguarde ou remova o lock se tiver certeza"
+# BACKUP_NO_LOCK=1 é interno: o restore já detém este lock durante toda a
+# operação (pre-backup + psql) e repassa a variável ao chamar este script.
+if [ -z "${BACKUP_NO_LOCK:-}" ]; then
+  exec 200>"$LOCKFILE"
+  if ! flock -n 200; then
+    die "outro backup/restore já está em execução (lock: $LOCKFILE); aguarde ou remova o lock se tiver certeza"
+  fi
 fi
 
 PGUSER="$($KUBECTL -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" ||
