@@ -21,3 +21,7 @@ node_modules/
 *.log
 tmp/
 app.jar
+
+# dumps do PostgreSQL — backups lógicos nunca devem ser versionados
+*.sql
+*.sql.gz
