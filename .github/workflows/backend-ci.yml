@@ -16,8 +16,8 @@ on:
   workflow_dispatch:
     inputs:
       backend_ref:
-        description: Ref do repositório backend
-        default: main
+        description: Ref do repositório backend (vazio = segue a branch que disparou)
+        default: ''
         required: false
 
 permissions:
@@ -58,7 +58,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Projeto-ES-2026-2-G1/backend
-          ref: ${{ inputs.backend_ref || 'main' }}
+          # Segue a branch que disparou (push: ref_name; PR: head_ref); manual pode forçar via backend_ref.
+          ref: ${{ inputs.backend_ref || github.head_ref || github.ref_name }}
           path: backend
           fetch-depth: 1
           ssh-key: ${{ env.BACKEND_SSH }}
@@ -68,7 +69,8 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: Projeto-ES-2026-2-G1/backend
-          ref: ${{ inputs.backend_ref || 'main' }}
+          # Segue a branch que disparou (push: ref_name; PR: head_ref); manual pode forçar via backend_ref.
+          ref: ${{ inputs.backend_ref || github.head_ref || github.ref_name }}
           path: backend
           fetch-depth: 1
           token: ${{ env.BACKEND_TOKEN }}
