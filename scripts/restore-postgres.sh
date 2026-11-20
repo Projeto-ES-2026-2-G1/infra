@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Restore lógico do PostgreSQL do projeto_es — issue #27 (.github).
-# Uso: scripts/restore-postgres.sh DUMP_FILE [--yes] [--no-pre-backup]
+# Uso: scripts/restore-postgres.sh DUMP_FILE [--yes] [--no-pre-backup] [--allow-live-backend]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

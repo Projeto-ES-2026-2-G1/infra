@@ -62,7 +62,7 @@ esac
 RETENTION=$((10#$RETENTION))
 
 case "$BACKUP_PREFIX" in
-  ''|*[!A-Za-z0-9._-]*) die "BACKUP_PREFIX deve ser um basename simples (letras, dígitos, ponto, _ e -; recebido: '$BACKUP_PREFIX')" ;;
+  ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*) die "BACKUP_PREFIX deve começar com letra ou dígito e conter só letras, dígitos, ponto, _ e - (recebido: '$BACKUP_PREFIX')" ;;
 esac
 
 if [ -z "${KUBECONFIG:-}" ] && [ -f /etc/rancher/k3s/k3s.yaml ]; then
