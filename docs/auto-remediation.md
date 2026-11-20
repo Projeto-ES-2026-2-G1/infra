@@ -31,13 +31,13 @@ O backend é `replicas: 1` com `strategy: Recreate` (`k8s/base/deployment.yaml`)
 - **Single-node, HA e retenção**: ver `docs/observability.md` §Limites conhecidos; não há dead-man switch externo.
 - **Circularidade**: se Prometheus/Alertmanager morrem, o `TargetDown` não é avaliado nem entregue; o sinal é o **silêncio** do `Watchdog` (que é `info` e cai no `repeat_interval: 4h` até existir rota dedicada — follow-up).
 - **CronJobs de higiene fora**: kubelet + retenções já cobrem; o que sobra (journal/host) exige `hostPath`/privileged e pode apagar dado do Postgres/CA.
-- **SMTP fora**: exige relay/credencial externa; webhook genérico (`url_file`) atende Discord/Slack/Telegram sem amarrar fornecedor.
+- **SMTP fora**: exige relay/credencial externa; webhook genérico (`url_file`) envia o JSON nativo do Alertmanager — serve qualquer endpoint HTTP que aceite esse payload (verificado em teste: endpoint incompatível responde 400 e o Alertmanager não retenta). Discord/Slack/Telegram exigem relay/adaptador ou os receivers nativos (`discord_configs`/`slack_configs`/`telegram_configs`), não o `webhook_configs` puro.
 - **Backend**: `/api/health` é 200 estático (liveness-safe); só `/api/health/db` consulta o banco. Sem Actuator no backend (sem `spring-boot-starter-actuator`), então sem métricas por pod — follow-up quando o backend expuser `/metrics`.
 
 ## Aceite (VM, evidência na issue)
 
 - `sudo ALERT_WEBHOOK_URL=... provision/observability.sh` verde e Secret montado.
-- Alerta sintético entregue no destino em ≤60s **e** resolved.
-- `BackendUnavailable` real (scale 0) entregue e resolvido.
+- Alerta sintético: firing entregue em ~30s e resolved em até ~6 min (`group_interval: 5m`; evidência com timestamps das duas mensagens).
+- `BackendUnavailable` real entregue e resolvido: `k3s kubectl -n simplimei set image deploy/backend backend=invalid:invalid` (derruba a única réplica porque o backend usa `strategy: Recreate`), aguardar o firing (~3 min), `k3s kubectl -n simplimei rollout undo deploy/backend` + `rollout status`, resolved em até ~6 min. Não usar `scale --replicas=0`: com spec=0 a regra (`available < spec`) não dispara — verificado com o KSM v2.20.0 real.
 - Recuperação nativa: pod de `kube-state-metrics` recriado sem intervenção.
 - `Watchdog` visível e `up{job="alertmanager"} == 1`.
