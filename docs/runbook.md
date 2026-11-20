@@ -136,25 +136,50 @@ Arquitetura e alternativas: `docs/tls-research.md` (por que CA interna vs Traefi
 
 ## Backup / Restore
 
-Dump lógico para o host (arquivo fora do Git):
+Backup automático do banco (issue #27): `scripts/backup-postgres.sh` faz dump lógico via `exec` no StatefulSet (usuário lido do Secret `simplimei-backend`), retém os N mais recentes e opcionalmente copia para fora da VM. Sem `--yes`/confirmação porque backup não é destrutivo; restore exige `--yes`.
+
+1. Backup manual imediato:
 
 ```bash
-k3s kubectl -n simplimei exec statefulset/postgres -- \
-  pg_dump -U <USUARIO> -d projeto_es --clean --if-exists \
-  > backup-projeto_es-$(date +%F).sql
+sudo BACKUP_DIR=/var/backups/simplimei-postgres RETENTION=7 scripts/backup-postgres.sh
 ```
 
-Retenção: manter os N dumps mais recentes (ex.: `ls -1t backup-projeto_es-*.sql | tail -n +8 | xargs rm -f`) e copiar para fora da VM (`scp`/`rsync`) — dump que só existe na mesma VM do banco não protege contra perda do disco.
-
-Restore (recria objetos por causa de `--clean`):
+2. Agendamento diário (cron no host, 03h) — ajuste o caminho absoluto do script para onde o repo está clonado na VM e o `BACKUP_REMOTE`:
 
 ```bash
-cat backup-projeto_es-<DATA>.sql | \
-  k3s kubectl -n simplimei exec -i statefulset/postgres -- \
-  psql -U <USUARIO> -d projeto_es
+sudo cp provision/cron.d/postgres-backup.example /etc/cron.d/postgres-backup
+sudo chmod 644 /etc/cron.d/postgres-backup
 ```
 
-Verificação pós-restore: `psql -c '\dt'` lista as tabelas e `/api/health/db` retorna 200. Alternativa em disaster recovery: snapshot do PVC `data-postgres-0` na StorageClass (quando suportado), sempre com o Postgres parado ou `pg_backup_start`/`pg_backup_stop`.
+3. Verificação do agendamento (dumps + log):
+
+```bash
+ls -l /var/backups/simplimei-postgres
+tail -n 20 /var/log/postgres-backup.log
+```
+
+4. Cópia para fora da VM (quando `BACKUP_REMOTE` vazio, só existe cópia local — não protege contra perda do disco):
+
+```bash
+sudo BACKUP_REMOTE=user@host:/path/backups scripts/backup-postgres.sh
+```
+
+5. Restore guiado (dry-run por padrão; `--yes` executa; faz pre-backup salvo `--no-pre-backup`; recusa com backend vivo salvo `--allow-live-backend`):
+
+```bash
+sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql
+sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql --yes
+```
+
+6. Verificação pós-restore:
+
+```bash
+k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" -d projeto_es -c '\dt'
+```
+
+7. Saúde da aplicação: `/api/health/db` retorna 200.
+
+Notas: backup/restore miram o overlay `prod` (o `local` usa `emptyDir` efêmero); dump manual legado (`pg_dump ... > backup-*.sql`) segue válido como fallback; alternativa em disaster recovery: snapshot do PVC `data-postgres-0` na StorageClass (quando suportado), sempre com o Postgres parado.
 
 Backup da CA interna (material crítico — fora da VM e fora do Git): quem tem a `ca.key` pode emitir certificados confiáveis por 10 anos; perder o cluster (ou `kubectl delete -f cert-manager.yaml`, que apaga o namespace `cert-manager`) força nova root + reemissão de tudo + redistribuição do `.crt` ao time.
 
