@@ -75,4 +75,4 @@ curl -s localhost:3100/ready          # após port-forward svc/loki 3100:3100
 curl -s localhost:3000/api/health     # após port-forward svc/grafana 3000:3000
 ```
 
-Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics`, `cert-manager` e `prometheus` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível.
+Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics`, `cert-manager` e `prometheus` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível. I4: `Watchdog` visível, `up{job="alertmanager"} == 1` e alerta sintético entregue/resolvido no destino (passo 7 do runbook).

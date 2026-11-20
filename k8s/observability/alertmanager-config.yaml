@@ -1,4 +1,4 @@
-# Roteamento do Alertmanager. Sem integração externa por ora (ver receiver default).
+# Roteamento do Alertmanager. Entrega externa via webhook (Secret `alertmanager-webhook`, fora do Git).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -27,7 +27,6 @@ data:
           repeat_interval: 1h
 
     receivers:
-      - name: default
       - name: webhook
         webhook_configs:
           - url_file: /etc/alertmanager/secrets/url

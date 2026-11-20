@@ -207,18 +207,46 @@ curl -s localhost:3100/ready
 curl -sG localhost:3100/loki/api/v1/labels
 ```
 
-7. Entrega e resposta a alertas (I4): o Alertmanager envia para o webhook do Secret `alertmanager-webhook` (criado pelo script a partir de `ALERT_WEBHOOK_URL`; sem ele o provision falha rápido com o comando exato). Matriz alerta→ação e limites: `docs/auto-remediation.md`. Teste de entrega e ações manuais:
+7. Entrega e resposta a alertas (I4): o Alertmanager envia para o webhook do Secret `alertmanager-webhook` (fora do Git). Matriz alerta→ação e limites: `docs/auto-remediation.md`.
+
+7.1. Crie/atualize o Secret e aplique a stack (idempotente; sem `ALERT_WEBHOOK_URL` e sem Secret, o script falha rápido):
 
 ```bash
-# criar o Secret (idempotente; ou exportar ALERT_WEBHOOK_URL antes do provision)
-k3s kubectl -n observability create secret generic alertmanager-webhook --from-literal=url=https://exemplo.com/webhook --dry-run=client -o yaml | k3s kubectl apply -f -
-# alerta sintético (em outro terminal, com o port-forward abaixo rodando)
+sudo ALERT_WEBHOOK_URL=https://exemplo.com/webhook provision/observability.sh
+```
+
+Não recrie o Secret com uma URL de exemplo quando ele já existe: `apply` sobrescreve a URL de produção.
+
+7.2. Confirme que o Alertmanager montou o Secret (redija a URL antes de colar a evidência):
+
+```bash
+k3s kubectl -n observability exec deploy/alertmanager -- cat /etc/alertmanager/secrets/url
+```
+
+7.3. Em outro terminal, abra o port-forward:
+
+```bash
 k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
+```
+
+7.4. Dispare um alerta sintético com TTL de 2 minutos:
+
+```bash
 curl -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \
-  -d '[{"labels":{"alertname":"TesteI4","severity":"critical"},"annotations":{"summary":"teste I4"},"endsAt":"2030-01-01T00:00:00Z"}]'
-# resposta manual allowlistada (dry-run por padrão; --yes para mutar)
-scripts/remediate.sh --list
-scripts/remediate.sh --plan TargetDown/deploy/prometheus
+  -d "[{\"labels\":{\"alertname\":\"TesteI4\",\"severity\":\"critical\"},\"annotations\":{\"summary\":\"teste I4\"},\"endsAt\":\"$(date -u -d '+2 min' +%Y-%m-%dT%H:%M:%SZ)\"}]"
+```
+
+7.5. Confirme o alerta ativo e, após o TTL, o resolved no destino (`send_resolved: true`) — a prova é a mensagem recebida, não o 200 do POST:
+
+```bash
+curl -s localhost:9093/api/v2/alerts
+```
+
+7.6. Ações manuais allowlistadas (dry-run por padrão; `--yes` para mutar):
+
+```bash
+scripts/remediate.sh target-restart prometheus
+scripts/remediate.sh cert-reissue simplimei/<cert>
 ```
 
 8. Mudanças de configuração (scrape/regras/Alertmanager/Loki/Fluent Bit/datasources): editar e rodar `sudo provision/observability.sh` — o script aplica e reinicia só os componentes cuja config mudou. Dashboards JSON recarregam sozinhos em até 30s (`updateIntervalSeconds`), sem restart. Se precisar reiniciar manualmente:
