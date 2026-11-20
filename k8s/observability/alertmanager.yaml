@@ -67,12 +67,18 @@ spec:
             - name: config
               mountPath: /etc/alertmanager
               readOnly: true
+            - name: webhook-secret
+              mountPath: /etc/alertmanager/secrets
+              readOnly: true
             - name: data
               mountPath: /alertmanager
       volumes:
         - name: config
           configMap:
             name: alertmanager-config
+        - name: webhook-secret
+          secret:
+            secretName: alertmanager-webhook
         - name: data
           persistentVolumeClaim:
             claimName: alertmanager-data

@@ -46,6 +46,11 @@ data:
         static_configs:
           - targets:
               - cert-manager.cert-manager.svc:9402
+
+      - job_name: alertmanager
+        static_configs:
+          - targets:
+              - alertmanager:9093
   rules.yml: |
     groups:
       - name: simplimei
@@ -149,7 +154,7 @@ data:
               description: "O certificado {{ $labels.namespace }}/{{ $labels.name }} está com Ready=False há 15 minutos."
 
           - alert: TargetDown
-            expr: up{job=~"node-exporter|kube-state-metrics|prometheus"} == 0
+            expr: up{job=~"node-exporter|kube-state-metrics|prometheus|alertmanager"} == 0
             for: 5m
             labels:
               severity: critical
@@ -158,10 +163,18 @@ data:
               description: "O job {{ $labels.job }} ({{ $labels.instance }}) não responde há 5 minutos; métricas podem estar incompletas."
 
           - alert: CertManagerTargetDown
-            expr: up{job="cert-manager"} == 0
+            expr: up{job="cert-manager"} == 0 and on() kube_namespace_status_phase{namespace="cert-manager",phase="Active"} == 1
             for: 5m
             labels:
               severity: warning
             annotations:
               summary: "cert-manager sem métricas"
               description: "O scrape do cert-manager falhou há 5 minutos (ou o cert-manager não está instalado); os alertas de certificado podem estar cegos."
+
+          - alert: Watchdog
+            expr: vector(1)
+            for: 0
+            labels:
+              severity: info
+            annotations:
+              summary: "pipeline de monitoramento vivo"

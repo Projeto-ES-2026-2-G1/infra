@@ -60,8 +60,12 @@ spec:
             initialDelaySeconds: 5
             periodSeconds: 10
             failureThreshold: 3
+          # /api/health é liveness-safe: 200 estático sem tocar no banco
+          # (só /api/health/db consulta o Postgres). Detecta HTTP travado;
+          # Postgres fora NÃO gera restart-loop por aqui.
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /api/health
               port: http
             initialDelaySeconds: 20
             periodSeconds: 30

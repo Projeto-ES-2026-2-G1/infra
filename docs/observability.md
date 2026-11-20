@@ -35,7 +35,7 @@ cert-manager (HTTP) ─────── :9402 ──────────�
 
 - Prometheus usa alvos estáticos (`node-exporter`, `kube-state-metrics` e `cert-manager`); métricas por pod (Actuator/Micrometer) ficam como follow-up quando o backend expuser `/metrics` — aí entram as annotations e o RBAC de service discovery.
 - O certificado do próprio Grafana usa a CA interna (annotation `cert-manager.io/cluster-issuer: simplimei-ca`); se o cert-manager não estiver instalado o Ingress sobe sem TLS emitido (aviso no script).
-- Alertmanager sem integração externa nesta entrega (UI em port-forward); webhook/e-mail é o ponto de extensão da I4 (resposta automatizada).
+- Alertmanager com entrega real (I4): receiver `webhook` genérico via `url_file` (Secret `alertmanager-webhook`, fora do Git), `send_resolved: true`, rota `severity=critical` com `repeat_interval: 1h` e `inhibit_rules`; sem isso os alertas só existiam na UI. Detalhes e matriz alerta→ação: `docs/auto-remediation.md`.
 
 ## Alertas
 
@@ -51,8 +51,9 @@ Regras em `k8s/observability/prometheus-config.yaml` (`rules.yml`):
 | NodeDiskLow | disco raiz com < 10% livre | 5m |
 | CertificateExpiringSoon | certificado expira em < 7 dias | 1h |
 | CertificateNotReady | `Certificate` com condição Ready=False | 15m |
-| TargetDown | node-exporter/kube-state-metrics/prometheus fora | 5m |
-| CertManagerTargetDown | scrape do cert-manager falhou (warning) | 5m |
+| TargetDown | node-exporter/kube-state-metrics/prometheus/alertmanager fora | 5m |
+| CertManagerTargetDown | scrape do cert-manager falhou (warning; só com namespace `cert-manager` existente) | 5m |
+| Watchdog | pipeline de monitoramento vivo (`vector(1)`, info) — silêncio = alarme | 0 |
 
 ## Limites conhecidos (aceitos nesta entrega)
 
@@ -74,4 +75,4 @@ curl -s localhost:3100/ready          # após port-forward svc/loki 3100:3100
 curl -s localhost:3000/api/health     # após port-forward svc/grafana 3000:3000
 ```
 
-Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics`, `cert-manager` e `prometheus` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível.
+Aceite: todos os pods `Running/Ready`; targets `node-exporter`, `kube-state-metrics`, `cert-manager` e `prometheus` em `up`; Loki `ready` e logs do namespace `simplimei` visíveis no Grafana; dashboards provisionados sem erro; tela de alertas do Alertmanager acessível. I4: `Watchdog` visível, `up{job="alertmanager"} == 1` e alerta sintético entregue/resolvido no destino (passo 7 do runbook).
