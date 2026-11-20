@@ -8,6 +8,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 log() { printf '[remediate] %s\n' "$*"; }
 die() { printf '[remediate] erro: %s\n' "$*" >&2; exit 1; }
 
+# Nome de recurso Kubernetes (RFC 1123 subdomain). Também barra `-` inicial,
+# que o kubectl interpretaria como flag (ex.: delete certificate --all).
+valid_k8s_name() {
+  local n="$1"
+  [ -n "$n" ] && [ "${#n}" -le 253 ] &&
+    [[ "$n" =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$ ]]
+}
+
 # Descoberta de KUBECTL conforme scripts/deploy.sh:14-23.
 if [ -z "${KUBECTL:-}" ]; then
   if command -v kubectl >/dev/null 2>&1; then
@@ -68,6 +76,13 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# --list é exclusivo: validar antes do exit 0 (senão --plan/--yes/ALERT são ignorados).
+if $LIST && { $PLAN || $YES || [ -n "$ALERT" ]; }; then
+  printf '[remediate] erro: --list é exclusivo (não combine com --plan/--yes/ALERT)\n' >&2
+  usage >&2
+  exit 2
+fi
+
 if $LIST; then
   cat <<'EOF'
 [remediate] matriz alerta → ação (allowlist estrita, nomes iguais aos do Prometheus):
@@ -86,10 +101,6 @@ fi
 # --plan é sempre dry-run: combinar com --yes é erro explícito.
 if $PLAN && $YES; then
   die "--plan é sempre dry-run; remova --yes ou use '<ALERT> --yes' para executar"
-fi
-if $LIST && { $PLAN || $YES || [ -n "$ALERT" ]; }; then
-  usage >&2
-  exit 2
 fi
 
 if [ -z "$ALERT" ]; then
@@ -153,10 +164,13 @@ run_target_restart() {
   if [ -z "$name" ] || [ "$name" = "$resource" ]; then
     die "target-restart recusado: nome ausente"
   fi
+  if ! valid_k8s_name "$name"; then
+    die "target-restart recusado: nome de recurso inválido ($name)"
+  fi
   log "recuperação: rollout restart de $resource no namespace $ns"
-  printf '%s\n' "$KUBECTL -n $ns rollout restart $resource"
+  printf '%s\n' "$KUBECTL -n $ns rollout restart -- $resource"
   if $YES; then
-    $KUBECTL -n "$ns" rollout restart "$resource"
+    $KUBECTL -n "$ns" rollout restart -- "$resource"
   fi
 }
 
@@ -170,15 +184,18 @@ run_cert_reissue() {
   if [ "$ns" != "simplimei" ] && [ "$ns" != "observability" ]; then
     die "cert-reissue recusado: namespace fora da allowlist (simplimei|observability): $ns"
   fi
+  if ! valid_k8s_name "$name"; then
+    die "cert-reissue recusado: nome de recurso inválido ($name)"
+  fi
   case "$(printf '%s' "$name" | tr '[:upper:]' '[:lower:]')" in
     *root*|*-ca|*clusterissuer*|*cluster-issuer*)
       die "cert-reissue recusado: nunca delete certificado root/CA ($name)"
       ;;
   esac
   log "recuperação: delete do Certificate $ns/$name para forçar reemissão"
-  printf '%s\n' "$KUBECTL -n $ns delete certificate $name"
+  printf '%s\n' "$KUBECTL -n $ns delete certificate -- $name"
   if $YES; then
-    $KUBECTL -n "$ns" delete certificate "$name"
+    $KUBECTL -n "$ns" delete certificate -- "$name"
   fi
 }
 
@@ -221,8 +238,8 @@ EOF
 main() {
   local action ns resource resolved
   resolved="$(resolve_alert "$ALERT")" || exit $?
-  # shellcheck disable=SC2162
-  read action ns resource <<< "$resolved"
+  # resolve_alert devolve TSV: IFS de tab evita colapsar whitespace no nome.
+  IFS=$'\t' read -r action ns resource <<< "$resolved"
   log "alerta=$ALERT ação=$action"
   case "$action" in
     target-restart) run_target_restart "$ns" "$resource" ;;
@@ -232,7 +249,12 @@ main() {
     *) die "ação não allowlistada: $action" ;;
   esac
   if $YES; then
-    log "ok: ação $action executada"
+    case "$action" in
+      target-restart|cert-reissue) log "ok: ação $action executada" ;;
+      backend-restart) log "ok: orientação exibida (nenhuma ação executada)" ;;
+      disk-report) log "ok: relatório somente leitura exibido" ;;
+      *) log "ok: ação $action concluída" ;;
+    esac
   else
     log "ok: plano exibido (dry-run; use --yes para executar)"
   fi
