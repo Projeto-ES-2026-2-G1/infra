@@ -2,6 +2,7 @@
 # Restore lógico do PostgreSQL do projeto_es — issue #27 (.github).
 # Uso: scripts/restore-postgres.sh DUMP_FILE [--yes] [--no-pre-backup] [--allow-live-backend]
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_SCRIPT="$ROOT/scripts/backup-postgres.sh"
@@ -48,6 +49,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+while [ $# -gt 0 ]; do case "$1" in *) if [ -z "$DUMP_FILE" ]; then DUMP_FILE="$1"; else usage >&2; exit 2; fi ;; esac; shift; done
 
 [ -n "$DUMP_FILE" ] || { usage >&2; exit 2; }
 
@@ -69,12 +71,33 @@ fi
 command -v base64 >/dev/null 2>&1 || die "base64 é obrigatório (instale coreutils)"
 command -v flock >/dev/null 2>&1 || die "flock é obrigatório (instale util-linux)"
 
+# Retorna número de réplicas/pods do backend prontos; retorna 1 se não conseguir consultar.
+backend_live_count() {
+  local status replicas ready_replicas pod_count
+  # deploy ausente (ex.: ambiente sem backend) = zero réplicas; só falha
+  # se nem os pods puderem ser listados (cluster acessível, verificado acima).
+  status="$($KUBECTL -n simplimei get deploy/backend -o jsonpath='{.status.replicas}{" "}{.status.readyReplicas}' 2>/dev/null)" || status=""
+  read -r replicas ready_replicas <<< "$status"
+  for val in "$replicas" "$ready_replicas"; do
+    case "$val" in
+      ''|*[!0-9]*) ;;
+      *) [ "$val" -gt 0 ] && { printf '%s\n' "$val"; return 0; } ;;
+    esac
+  done
+  pod_count="$($KUBECTL -n simplimei get pods -l app=backend --no-headers 2>/dev/null | wc -l)" || return 1
+  case "$pod_count" in
+    ''|*[!0-9]*) printf '0\n' ;;
+    *) printf '%s\n' "$pod_count" ;;
+  esac
+}
+
 # --- preflight ---------------------------------------------------------------
 [ -e "$DUMP_FILE" ] || die "arquivo de dump não encontrado: $DUMP_FILE"
 [ -f "$DUMP_FILE" ] || die "caminho não é um arquivo regular: $DUMP_FILE"
 [ -r "$DUMP_FILE" ] || die "arquivo de dump não legível: $DUMP_FILE"
 [ -s "$DUMP_FILE" ] || die "arquivo de dump está vazio: $DUMP_FILE"
 grep -q "^-- PostgreSQL database dump" "$DUMP_FILE" || die "arquivo não parece um dump do pg_dump (cabeçalho ausente): $DUMP_FILE"
+tail -n 20 "$DUMP_FILE" | grep -q "^-- PostgreSQL database dump complete$" || die "dump incompleto (rodapé ausente — transferência truncada?): $DUMP_FILE"
 
 if ! $KUBECTL version >/dev/null 2>&1; then
   die "kubectl não consegue falar com o cluster (verifique KUBECONFIG=${KUBECONFIG:-<não definido>} e o serviço K3s)"
@@ -92,31 +115,6 @@ PGUSER="$($KUBECTL -n simplimei get secret simplimei-backend -o jsonpath='{.data
   die "não foi possível ler POSTGRES_USER do secret simplimei-backend"
 [ -n "$PGUSER" ] || die "POSTGRES_USER está vazio no secret simplimei-backend"
 
-# --- backend vivo: recusa por padrão -----------------------------------------
-READY_REPLICAS="$($KUBECTL -n simplimei get deploy/backend -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
-case "$READY_REPLICAS" in
-  ''|*[!0-9]*) ;;
-  *)
-    if [ "$READY_REPLICAS" -gt 0 ] && ! $ALLOW_LIVE; then
-      die "backend possui $READY_REPLICAS réplica(s) pronta(s) — pare o backend (janela de manutenção) ou repita com --allow-live-backend"
-    fi
-    if [ "$READY_REPLICAS" -gt 0 ]; then
-      log "aviso: backend possui $READY_REPLICAS réplica(s) pronta(s) (--allow-live-backend); o restore pode ser bloqueado por DDL ativa"
-    fi
-    ;;
-esac
-
-# --- lock compartilhado com o backup (toda a operação) ------------------------
-# Mesmo lock de scripts/backup-postgres.sh: impede cron/backup concorrente
-# durante pre-backup + psql. O pre-backup abaixo recebe BACKUP_NO_LOCK=1
-# porque o lock já está detido aqui (flock é por descrição de arquivo).
-RESTORE_LOCK_DIR="${BACKUP_DIR:-/var/backups/simplimei-postgres}"
-mkdir -p "$RESTORE_LOCK_DIR" || die "não foi possível criar o diretório de lock: $RESTORE_LOCK_DIR"
-exec 201>"$RESTORE_LOCK_DIR/.backup-postgres.lock"
-if ! flock -n 201; then
-  die "outro backup/restore já está em execução (lock: $RESTORE_LOCK_DIR/.backup-postgres.lock); aguarde ou remova o lock se tiver certeza"
-fi
-
 # --- dry-run -----------------------------------------------------------------
 if ! $YES; then
   log "dry-run: nenhuma alteração será feita"
@@ -131,8 +129,31 @@ if ! $YES; then
   fi
   log "dry-run: restore: cat \"$DUMP_FILE\" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql --single-transaction -v ON_ERROR_STOP=1 -U \"$PGUSER\" -d projeto_es"
   log "dry-run: pós-check: $KUBECTL -n simplimei exec statefulset/postgres -- psql -U \"$PGUSER\" -d projeto_es -c '\\dt'"
+  if LIVE_COUNT="$(backend_live_count)" && [ "$LIVE_COUNT" -gt 0 ]; then
+    log "aviso: backend vivo — --yes exigirá --allow-live-backend ou scale --replicas=0"
+  fi
   log "ok: plano exibido (dry-run; use --yes para executar)"
   exit 0
+fi
+
+# --- backend vivo: recusa por padrão -----------------------------------------
+LIVE_COUNT="$(backend_live_count)" || die "não foi possível verificar réplicas do backend"
+if [ "$LIVE_COUNT" -gt 0 ]; then
+  if ! $ALLOW_LIVE; then
+    die "backend vivo ($LIVE_COUNT réplica(s)/pod(s)) — pare o backend (janela de manutenção) ou repita com --allow-live-backend"
+  fi
+  log "aviso: backend possui $LIVE_COUNT réplica(s)/pod(s) pronto(s) (--allow-live-backend); o restore pode ser bloqueado por DDL ativa"
+fi
+
+# --- lock compartilhado com o backup (toda a operação) ------------------------
+# Mesmo lock de scripts/backup-postgres.sh: impede cron/backup concorrente
+# durante pre-backup + psql. O pre-backup abaixo recebe BACKUP_NO_LOCK=1
+# porque o lock já está detido aqui (flock é por descrição de arquivo).
+RESTORE_LOCKFILE="/var/lock/simplimei-postgres.lock"
+mkdir -p "$(dirname "$RESTORE_LOCKFILE")" || die "não foi possível criar o diretório de lock: $(dirname "$RESTORE_LOCKFILE")"
+exec 201>"$RESTORE_LOCKFILE"
+if ! flock -n 201; then
+  die "outro backup/restore já está em execução (lock: $RESTORE_LOCKFILE); aguarde ou remova o lock se tiver certeza"
 fi
 
 # --- pre-backup --------------------------------------------------------------
