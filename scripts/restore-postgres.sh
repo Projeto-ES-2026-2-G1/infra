@@ -7,7 +7,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_SCRIPT="$ROOT/scripts/backup-postgres.sh"
 
 log() { printf '[restore] %s\n' "$*"; }
-die() { printf '[restore] erro: %b\n' "$*" >&2; exit 1; }
+die() { printf '[restore] erro: %s\n' "$*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
@@ -68,6 +68,7 @@ command -v base64 >/dev/null 2>&1 || die "base64 é obrigatório (instale coreut
 [ -f "$DUMP_FILE" ] || die "caminho não é um arquivo regular: $DUMP_FILE"
 [ -r "$DUMP_FILE" ] || die "arquivo de dump não legível: $DUMP_FILE"
 [ -s "$DUMP_FILE" ] || die "arquivo de dump está vazio: $DUMP_FILE"
+grep -q "^-- PostgreSQL database dump" "$DUMP_FILE" || die "arquivo não parece um dump do pg_dump (cabeçalho ausente): $DUMP_FILE"
 
 if ! $KUBECTL version >/dev/null 2>&1; then
   die "kubectl não consegue falar com o cluster (verifique KUBECONFIG=${KUBECONFIG:-<não definido>} e o serviço K3s)"
@@ -108,19 +109,21 @@ if ! $YES; then
       die "dry-run: pre-backup recusado — script não encontrado ou não executável: $BACKUP_SCRIPT (crie-o a partir da issue #27 e torne-o executável: chmod +x)"
     fi
   fi
-  log "dry-run: restore: cat \"$DUMP_FILE\" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql -v ON_ERROR_STOP=1 -U \"$PGUSER\" -d projeto_es"
+  log "dry-run: restore: cat \"$DUMP_FILE\" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql --single-transaction -v ON_ERROR_STOP=1 -U \"$PGUSER\" -d projeto_es"
   log "dry-run: pós-check: $KUBECTL -n simplimei exec statefulset/postgres -- psql -U \"$PGUSER\" -d projeto_es -c '\\dt'"
   log "ok: plano exibido (dry-run; use --yes para executar)"
   exit 0
 fi
 
 # --- pre-backup --------------------------------------------------------------
+# Prefixo próprio: o dump de segurança nunca entra na rotação dos backups
+# agendados (backup-projeto_es-*.sql) e nunca colide com o $DUMP_FILE.
 if $NO_PRE; then
   log "pre-backup ignorado (--no-pre-backup)"
 else
   if [ -x "$BACKUP_SCRIPT" ]; then
-    log "pre-backup: chamando $BACKUP_SCRIPT"
-    "$BACKUP_SCRIPT" || die "pre-backup falhou (verifique logs acima)"
+    log "pre-backup: chamando $BACKUP_SCRIPT (prefixo pre-restore-projeto_es)"
+    BACKUP_PREFIX="pre-restore-projeto_es" "$BACKUP_SCRIPT" || die "pre-backup falhou (verifique logs acima)"
   else
     die "pre-backup recusado — script não encontrado ou não executável: $BACKUP_SCRIPT (crie-o a partir da issue #27 e torne-o executável: chmod +x)"
   fi
@@ -128,12 +131,12 @@ fi
 
 # --- restore -----------------------------------------------------------------
 log "iniciando restore a partir de $DUMP_FILE"
-cat "$DUMP_FILE" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es ||
+cat "$DUMP_FILE" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql --single-transaction -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es ||
   die "restore falhou (verifique logs acima; o dump pode estar incompatível ou o banco pode estar bloqueado)"
 
 # --- pós-check ---------------------------------------------------------------
 log "executando pós-check (\\dt)"
-$KUBECTL -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c '\dt' >/dev/null ||
+$KUBECTL -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c '\dt' ||
   die "pós-check falhou (banco não respondeu ou \\dt retornou erro)"
 
 log "ok: restore concluído — valide /api/health/db (esperado HTTP 200) antes de liberar o tráfego"

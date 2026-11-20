@@ -144,7 +144,7 @@ Backup automático do banco (issue #27): `scripts/backup-postgres.sh` faz dump l
 sudo BACKUP_DIR=/var/backups/simplimei-postgres RETENTION=7 scripts/backup-postgres.sh
 ```
 
-2. Agendamento diário (cron no host, 03h):
+2. Agendamento diário (cron no host, 03h) — ajuste o caminho absoluto do script para onde o repo está clonado na VM e o `BACKUP_REMOTE`:
 
 ```bash
 sudo cp provision/cron.d/postgres-backup.example /etc/cron.d/postgres-backup
@@ -167,14 +167,14 @@ sudo BACKUP_REMOTE=user@host:/path/backups scripts/backup-postgres.sh
 5. Restore guiado (dry-run por padrão; `--yes` executa; faz pre-backup salvo `--no-pre-backup`):
 
 ```bash
-scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql
+sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql
 sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql --yes
 ```
 
 6. Verificação pós-restore:
 
 ```bash
-k3s kubectl -n simplimei exec statefulset/postgres -- psql -U $(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d) -d projeto_es -c '\dt'
+k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" -d projeto_es -c '\dt'
 ```
 
 7. Saúde da aplicação: `/api/health/db` retorna 200.

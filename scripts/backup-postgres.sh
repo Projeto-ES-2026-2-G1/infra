@@ -2,11 +2,12 @@
 # Backup lógico do PostgreSQL do projeto_es — issue #27 (.github).
 # Uso: scripts/backup-postgres.sh [--backup-dir <dir>] [--retention <dias>] [--remote <target>]
 set -euo pipefail
+umask 077
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/simplimei-postgres}"
 RETENTION="${RETENTION:-7}"
 BACKUP_REMOTE="${BACKUP_REMOTE:-}"
+BACKUP_PREFIX="${BACKUP_PREFIX:-backup-projeto_es}"
 
 log() { printf '[backup] %s\n' "$*"; }
 die() { printf '[backup] erro: %s\n' "$*" >&2; exit 1; }
@@ -23,7 +24,7 @@ Opções:
   --remote <target>    destino rsync/scp opcional, ex.: user@host:/path/backups
   --help               exibe esta ajuda
 
-Variáveis de ambiente equivalentes: BACKUP_DIR, RETENTION, BACKUP_REMOTE.
+Variáveis de ambiente equivalentes: BACKUP_DIR, RETENTION, BACKUP_REMOTE, BACKUP_PREFIX.
 EOF
 }
 
@@ -78,7 +79,7 @@ command -v flock >/dev/null 2>&1 || die "flock é obrigatório (instale util-lin
 command -v df >/dev/null 2>&1 || die "df é obrigatório (instale coreutils)"
 
 if ! $KUBECTL version >/dev/null 2>&1; then
-  die "kubectl não consegue falar com o cluster (verifique KUBECONFIG=$KUBECONFIG e o serviço K3s)"
+  die "kubectl não consegue falar com o cluster (verifique KUBECONFIG=${KUBECONFIG:-<não definido>} e o serviço K3s)"
 fi
 
 if ! $KUBECTL -n simplimei get secret simplimei-backend >/dev/null 2>&1; then
@@ -114,43 +115,49 @@ if ! $KUBECTL -n simplimei exec statefulset/postgres -- pg_isready -U "$PGUSER" 
 fi
 
 TIMESTAMP="$(date -u +%Y-%m-%dT%H%M%SZ)"
-DUMP_FILE="$BACKUP_DIR/backup-projeto_es-$TIMESTAMP.sql"
+DUMP_FILE="$BACKUP_DIR/${BACKUP_PREFIX}-$TIMESTAMP.sql"
+TMP_DUMP="$DUMP_FILE.tmp"
 log "iniciando dump para $DUMP_FILE"
 
-$KUBECTL -n simplimei exec statefulset/postgres -- pg_dump -U "$PGUSER" -d projeto_es --clean --if-exists > "$DUMP_FILE" ||
-  die "pg_dump falhou (verifique logs acima e a conectividade com o PostgreSQL)"
-
-if [ ! -s "$DUMP_FILE" ]; then
-  rm -f "$DUMP_FILE"
-  die "dump gerado está vazio — arquivo removido"
+if ! $KUBECTL -n simplimei exec statefulset/postgres -- pg_dump -U "$PGUSER" -d projeto_es --clean --if-exists > "$TMP_DUMP"; then
+  rm -f "$TMP_DUMP"
+  die "pg_dump falhou — arquivo temporário removido (verifique logs acima e a conectividade com o PostgreSQL)"
 fi
 
-if ! grep -q "^-- PostgreSQL database dump" "$DUMP_FILE"; then
-  rm -f "$DUMP_FILE"
-  die "dump não contém o cabeçalho esperado do pg_dump — arquivo removido"
+if [ ! -s "$TMP_DUMP" ]; then
+  rm -f "$TMP_DUMP"
+  die "dump gerado está vazio — arquivo temporário removido"
 fi
 
+if ! grep -q "^-- PostgreSQL database dump" "$TMP_DUMP"; then
+  rm -f "$TMP_DUMP"
+  die "dump não contém o cabeçalho esperado do pg_dump — arquivo temporário removido"
+fi
+
+mv "$TMP_DUMP" "$DUMP_FILE"
 chmod 600 "$DUMP_FILE"
 
-# Rotação local: mantém os $RETENTION dumps mais recentes.
-PRUNE_LIST="$(ls -1t "$BACKUP_DIR"/backup-projeto_es-*.sql 2>/dev/null | tail -n +$((RETENTION + 1)))"
+# Rotação local: mantém os $RETENTION dumps mais recentes deste prefixo.
+# (O pre-backup do restore usa prefixo próprio e nunca expulsa backups agendados.)
+PRUNE_LIST="$(ls -1t "$BACKUP_DIR"/"${BACKUP_PREFIX}"-*.sql 2>/dev/null | tail -n +$((RETENTION + 1)))"
 if [ -n "$PRUNE_LIST" ]; then
-  printf '%s\n' "$PRUNE_LIST" | xargs -r rm -f
-  log "rotação: mantidos $RETENTION dumps mais recentes"
+  printf '%s\n' "$PRUNE_LIST" | xargs -r -d '\n' rm -f --
+  log "rotação: mantidos $RETENTION dumps mais recentes (prefixo $BACKUP_PREFIX)"
 fi
 
 # Cópia remota opcional (exige rsync ou scp somente quando BACKUP_REMOTE está definido).
+# SSH em BatchMode + timeout para nunca travar o cron sem TTY.
 if [ -n "$BACKUP_REMOTE" ]; then
   command -v rsync >/dev/null 2>&1 || command -v scp >/dev/null 2>&1 || die "rsync ou scp é obrigatório para cópia remota (instale um dos dois)"
   log "copiando dump para $BACKUP_REMOTE"
   if command -v rsync >/dev/null 2>&1; then
-    rsync -a "$DUMP_FILE" "$BACKUP_REMOTE/" ||
-      die "rsync falhou para $BACKUP_REMOTE (verifique conectividade SSH, permissões e que o diretório remoto existe)"
+    rsync -a -e "ssh -o BatchMode=yes -o ConnectTimeout=15" "$DUMP_FILE" "$BACKUP_REMOTE/" ||
+      die "rsync falhou para $BACKUP_REMOTE (verifique chave SSH, conectividade e que o diretório remoto existe)"
   else
-    scp "$DUMP_FILE" "$BACKUP_REMOTE/" ||
-      die "scp falhou para $BACKUP_REMOTE (verifique conectividade SSH e permissões de escrita)"
+    scp -o BatchMode=yes -o ConnectTimeout=15 "$DUMP_FILE" "$BACKUP_REMOTE/" ||
+      die "scp falhou para $BACKUP_REMOTE (verifique chave SSH, conectividade e permissões de escrita)"
   fi
 fi
 
-RETAINED="$(ls -1 "$BACKUP_DIR"/backup-projeto_es-*.sql 2>/dev/null | wc -l)"
+RETAINED="$(ls -1 "$BACKUP_DIR"/"${BACKUP_PREFIX}"-*.sql 2>/dev/null | wc -l)"
 log "ok: dump concluído em $DUMP_FILE ($RETAINED dump(s) retido(s) em $BACKUP_DIR)"
