@@ -11,6 +11,10 @@ esac
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OVERLAY="$ROOT/k8s/overlays/$ENV_NAME"
 
+if [ -z "${KUBECONFIG:-}" ] && [ -f /etc/rancher/k3s/k3s.yaml ]; then
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+fi
+
 if [ -z "${KUBECTL:-}" ]; then
   if command -v kubectl >/dev/null 2>&1; then
     KUBECTL="kubectl"
@@ -32,6 +36,11 @@ fi
 
 if ! $KUBECTL -n simplimei get secret simplimei-backend >/dev/null 2>&1; then
   printf 'erro: secret "simplimei-backend" não existe. Crie com:\n  %s -n simplimei create secret generic simplimei-backend --from-env-file=<arquivo.env>\n' "$KUBECTL" >&2
+  exit 1
+fi
+
+if [ "$ENV_NAME" = "prod" ] && ! $KUBECTL -n simplimei get secret ghcr-pull >/dev/null 2>&1; then
+  printf 'erro: secret "ghcr-pull" não encontrado no namespace simplimei (crie o pull secret do GHCR — ver docs/runbook.md §Deploy)\n' >&2
   exit 1
 fi
 

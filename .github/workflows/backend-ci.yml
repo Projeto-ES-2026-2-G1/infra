@@ -108,6 +108,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Metadata da imagem
+        id: meta
+        if: steps.preflight.outputs.ready == 'true'
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=dev,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
+            type=raw,value=main,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+            type=sha,format=short,prefix=${{ github.ref_name }}-
+
       - name: Build e push da imagem
         if: steps.preflight.outputs.ready == 'true'
         uses: docker/build-push-action@v7
@@ -117,10 +128,7 @@ jobs:
           push: ${{ github.event_name == 'push' }}
           provenance: false
           platforms: linux/amd64
-          tags: |
-            type=raw,value=dev,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/dev' }}
-            type=raw,value=main,enable=${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-            type=sha,format=short,prefix=${{ github.ref_name }}-
+          tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
 

@@ -24,8 +24,9 @@ _(cluster K3s na VM)_
 
    `POSTGRES_USER` deve ser igual a `SPRING_DATASOURCE_USERNAME` (o Postgres cria o usuário no primeiro boot com essas credenciais).
 
-3. `scripts/deploy.sh prod` — valida o overlay, aplica e aguarda o rollout do postgres e do backend.
-4. Verificação: `k3s kubectl -n simplimei get pods,svc,ingress`.
+3. (uma vez) `k3s kubectl -n simplimei create secret docker-registry ghcr-pull --docker-server=ghcr.io --docker-username=<SEU-USUARIO-GITHUB> --docker-password=<PAT-com-read:packages> --dry-run=client -o yaml | k3s kubectl apply -f -` — o PAT precisa do escopo `read:packages`.
+4. `scripts/deploy.sh prod` — valida o overlay, aplica e aguarda o rollout do postgres e do backend.
+5. Verificação: `k3s kubectl -n simplimei get pods,svc,ingress`.
 
 ## Banco de dados
 
@@ -67,7 +68,7 @@ k3s kubectl -n simplimei create secret generic simplimei-backend \
 
 HTTPS no ingress via cert-manager + CA interna: a root `simplimei-root-ca` vive no namespace `cert-manager` e o `ClusterIssuer` `simplimei-ca` emite o leaf para o host `simplimei.lan`, gravado no Secret `simplimei-tls` (namespace `simplimei`).
 
-1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os recursos TLS só existem depois dos CRDs. O deploy funciona mesmo antes do cert-manager (o `deploy.sh prod` agora exige o ClusterIssuer e falha rápido); sem ele, o ingress seria criado sem TLS e a emissão aconteceria automaticamente quando o cert-manager instalar (self-heal do ingress-shim).
+1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os recursos TLS só existem depois dos CRDs. O `deploy.sh prod` falha rápido sem o ClusterIssuer `simplimei-ca`, portanto não há caminho de self-heal via deploy.sh (o self-heal do ingress-shim só se aplica a manifests aplicados manualmente).
 2. Instalação (idempotente — pode reexecutar):
 
 ```bash
@@ -213,7 +214,7 @@ Notas: backup/restore miram o overlay `prod` (o `local` usa `emptyDir` efêmero)
 Backup da CA interna (material crítico — fora da VM e fora do Git): quem tem a `ca.key` pode emitir certificados confiáveis por 10 anos; perder o cluster (ou `kubectl delete -f cert-manager.yaml`, que apaga o namespace `cert-manager`) força nova root + reemissão de tudo + redistribuição do `.crt` ao time.
 
 ```bash
-k3s kubectl -n cert-manager get secret simplimei-root-ca -o yaml > simplimei-root-ca.secret.yaml
+(umask 077 && k3s kubectl -n cert-manager get secret simplimei-root-ca -o yaml > simplimei-root-ca.secret.yaml)
 # copie para o mesmo cofre offline do arquivo .env do backend; nunca distribua este arquivo a clientes
 ```
 
