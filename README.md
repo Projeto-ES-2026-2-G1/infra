@@ -13,10 +13,10 @@ Infraestrutura do SimpliMEI (Projeto-ES-2026-2-G1): bootstrap, CI/registry, k8s,
 
 | Caminho | Conteúdo |
 |---|---|
-| `provision/` | bootstrap do servidor de produção + cert-manager/CA interna (`cert-manager.sh`) + stack de observabilidade (`observability.sh`) |
+| `provision/` | bootstrap do servidor de produção + cert-manager/CA interna (`cert-manager.sh`) + stack de observabilidade (`observability.sh`) + exemplo cron de backup (`cron.d/postgres-backup.example`, issue I12) |
 | `.github/workflows/` | CI/registry da imagem do backend |
 | `k8s/` | manifests k8s base/overlays + TLS (`k8s/tls`) + observabilidade (`k8s/observability`) |
-| `scripts/` | operação: deploy e resposta a alertas (`remediate.sh`, issue I4) |
+| `scripts/` | operação: deploy, resposta a alertas (`remediate.sh`, issue I4) e backup/restore do Postgres (`backup-postgres.sh`, `restore-postgres.sh`, issue I12) |
 | `docs/runbook.md` | manual operacional |
 | `docs/auto-remediation.md` | decisão, matriz alerta→ação e limites da resposta a alertas (I4) |
 
