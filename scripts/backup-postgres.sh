@@ -105,10 +105,11 @@ if [ "${USAGE_PCT:-0}" -ge 80 ]; then
   die "espaço insuficiente em $BACKUP_DIR (uso: ${USAGE_PCT}%)"
 fi
 
-LOCKFILE="$BACKUP_DIR/.backup-postgres.lock"
+LOCKFILE="/var/lock/simplimei-postgres.lock"
 # BACKUP_NO_LOCK=1 é interno: o restore já detém este lock durante toda a
 # operação (pre-backup + psql) e repassa a variável ao chamar este script.
 if [ -z "${BACKUP_NO_LOCK:-}" ]; then
+  mkdir -p "$(dirname "$LOCKFILE")" || die "não foi possível criar diretório do lock: $(dirname "$LOCKFILE")"
   exec 200>"$LOCKFILE"
   if ! flock -n 200; then
     die "outro backup/restore já está em execução (lock: $LOCKFILE); aguarde ou remova o lock se tiver certeza"
@@ -142,6 +143,8 @@ if ! grep -q "^-- PostgreSQL database dump" "$TMP_DUMP"; then
   rm -f "$TMP_DUMP"
   die "dump não contém o cabeçalho esperado do pg_dump — arquivo temporário removido"
 fi
+
+tail -n 20 "$TMP_DUMP" | grep -q "^-- PostgreSQL database dump complete$" || { rm -f "$TMP_DUMP"; die "dump incompleto (rodapé ausente) — arquivo temporário removido"; }
 
 mv "$TMP_DUMP" "$DUMP_FILE"
 chmod 600 "$DUMP_FILE"
