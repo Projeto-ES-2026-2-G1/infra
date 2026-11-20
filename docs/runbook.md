@@ -164,20 +164,49 @@ tail -n 20 /var/log/postgres-backup.log
 sudo BACKUP_REMOTE=user@host:/path/backups scripts/backup-postgres.sh
 ```
 
-5. Restore guiado (dry-run por padrão; `--yes` executa; faz pre-backup salvo `--no-pre-backup`; recusa com backend vivo salvo `--allow-live-backend`):
+5. Escalar backend para 0 (janela de manutenção):
+
+```bash
+k3s kubectl -n simplimei scale deploy/backend --replicas=0
+```
+
+6. Aguardar terminação:
+
+```bash
+k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s
+```
+
+7. Dry-run do plano:
 
 ```bash
 sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql
+```
+
+8. Restore (`--yes` executa; faz pre-backup salvo `--no-pre-backup`; recusa com backend vivo salvo `--allow-live-backend`):
+
+```bash
 sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql --yes
 ```
 
-6. Verificação pós-restore:
+9. Verificação pós-restore:
 
 ```bash
 k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" -d projeto_es -c '\dt'
 ```
 
-7. Saúde da aplicação: `/api/health/db` retorna 200.
+10. Voltar backend:
+
+```bash
+k3s kubectl -n simplimei scale deploy/backend --replicas=1
+```
+
+11. Aguardar rollout:
+
+```bash
+k3s kubectl -n simplimei rollout status deploy/backend --timeout=120s
+```
+
+12. Saúde da aplicação: `/api/health/db` retorna 200.
 
 Notas: backup/restore miram o overlay `prod` (o `local` usa `emptyDir` efêmero); dump manual legado (`pg_dump ... > backup-*.sql`) segue válido como fallback; alternativa em disaster recovery: snapshot do PVC `data-postgres-0` na StorageClass (quando suportado), sempre com o Postgres parado.
 
