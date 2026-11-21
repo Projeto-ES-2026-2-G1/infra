@@ -139,8 +139,6 @@ Arquitetura e alternativas: `docs/tls-research.md` (por que CA interna vs Traefi
 
 Backup automático do banco (issue #27): `scripts/backup-postgres.sh` faz dump lógico via `exec` no StatefulSet (usuário lido do Secret `simplimei-backend`), retém os N mais recentes e opcionalmente copia para fora da VM. Sem `--yes`/confirmação porque backup não é destrutivo; restore exige `--yes`.
 
-> Nota (verificação do backend): a checagem é **fail-closed** — erro de consulta (API/RBAC/rede/timeout) aborta o `--yes` sem retry; o dry-run apenas avisa e sai 0. Deploy/backend ausente conta como 0. O seletor de pods é lido de `.spec.selector.matchLabels`; pods `Terminating`/pendentes contam como vivos, por isso o passo 6 (aguardar sumirem) é obrigatório. `--allow-live-backend` só libera backend *vivo* e nunca mascara erro de verificação. RBAC necessário: `get deployments`, `list pods`, `get secrets`, `get statefulsets`, `create pods/exec` (namespace `simplimei`).
-
 1. Backup manual imediato:
 
 ```bash
