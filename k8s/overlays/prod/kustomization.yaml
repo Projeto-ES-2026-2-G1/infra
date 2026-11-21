@@ -3,10 +3,11 @@ kind: Kustomization
 namespace: simplimei
 resources:
   - ../../base
-# tag :dev até o cutover do release; host definitivo é definido na fase de TLS
+# Pin imutável da release (issue #20): digest publicado pelo push em main
+# após o merge da #14; prod não consome mais tag mutável.
 images:
   - name: ghcr.io/projeto-es-2026-2-g1/backend
-    newTag: dev
+    digest: sha256:6b714a2f6a9d52ac5ad02d99009c739e6a40a3b9c81b2531ff93f742a0907619
 patches:
   - target:
       kind: Deployment
