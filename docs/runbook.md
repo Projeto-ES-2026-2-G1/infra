@@ -4,24 +4,345 @@
 
 ## Bootstrap
 
-_(a preencher — `provision/bootstrap.sh`)_
+_(cluster K3s na VM)_
+
+1. `sudo provision/bootstrap.sh` — instala o K3s pinado (`v1.37.2+k3s1`) e aguarda o nó ficar Ready; reexecutável (pula se a versão já estiver ativa).
+2. Verificação: `k3s kubectl get nodes` (Ready) e `k3s kubectl get ingressclass` (traefik).
 
 ## Deploy
 
-_(a preencher)_
+1. (uma vez) `k3s kubectl create namespace simplimei`
+2. (uma vez; reexecutável — forma idempotente) `k3s kubectl -n simplimei create secret generic simplimei-backend --from-env-file=<arquivo.env> --dry-run=client -o yaml | k3s kubectl apply -f -` — arquivo fora do Git, com as chaves:
+
+   ```env
+   SPRING_DATASOURCE_URL=jdbc:postgresql://postgres:5432/projeto_es
+   SPRING_DATASOURCE_USERNAME=<USUARIO>
+   SPRING_DATASOURCE_PASSWORD=<SENHA_FORTE>
+   POSTGRES_USER=<USUARIO>
+   POSTGRES_PASSWORD=<SENHA_FORTE>
+   ```
+
+   `POSTGRES_USER` deve ser igual a `SPRING_DATASOURCE_USERNAME` (o Postgres cria o usuário no primeiro boot com essas credenciais).
+
+3. (uma vez) `k3s kubectl -n simplimei create secret docker-registry ghcr-pull --docker-server=ghcr.io --docker-username=<SEU-USUARIO-GITHUB> --docker-password=<PAT-com-read:packages> --dry-run=client -o yaml | k3s kubectl apply -f -` — o PAT precisa do escopo `read:packages`.
+4. `scripts/deploy.sh prod` — valida o overlay, aplica e aguarda o rollout do postgres e do backend.
+5. Verificação: `k3s kubectl -n simplimei get pods,svc,ingress`.
 
 ## Banco de dados
 
-_(a preencher)_
+Postgres in-cluster: StatefulSet `postgres:16` (1 réplica, PVC 5Gi, `PGDATA` em subpath) + Service headless `postgres:5432`, no namespace `simplimei`. Local usa `emptyDir` (dados efêmeros por design — perdem-se ao recriar o pod; dados persistentes só em `prod`).
+
+> `local` e `prod` são ambientes distintos (máquina local vs VM de produção), não
+> alternáveis no mesmo cluster: `spec.volumeClaimTemplates` é imutável, então
+> aplicar os dois overlays sobre o mesmo StatefulSet é rejeitado em qualquer
+> direção. Para migrar de um para o outro, faça dump/restore dos dados e
+> recrie o StatefulSet.
+
+### Verificar
+
+```bash
+k3s kubectl -n simplimei rollout status statefulset/postgres --timeout=180s
+k3s kubectl -n simplimei exec statefulset/postgres -- pg_isready -d projeto_es
+```
+
+### Rotação de credenciais
+
+1. Atualize a senha no Postgres primeiro — via `\password` (interativo, a senha não passa pela linha de comando):
+
+```bash
+k3s kubectl -n simplimei exec -it statefulset/postgres -- \
+  psql -U <USUARIO> -d projeto_es -c '\password <USUARIO>'
+```
+2. Aplique o Secret de forma idempotente (sem delete/recreate):
+
+```bash
+k3s kubectl -n simplimei create secret generic simplimei-backend \
+  --from-env-file=<arquivo.env-atualizado> \
+  --dry-run=client -o yaml | k3s kubectl apply -f -
+```
+
+3. Reinicie o backend para recarregar as variáveis: `k3s kubectl -n simplimei rollout restart deployment/backend` e aguarde `rollout status`.
+4. Valide a conectividade nos logs: `k3s kubectl -n simplimei logs -l app=backend --tail=50`.
 
 ## TLS / HTTPS
 
-_(a preencher)_
+HTTPS no ingress via cert-manager + CA interna: a root `simplimei-root-ca` vive no namespace `cert-manager` e o `ClusterIssuer` `simplimei-ca` emite o leaf para o host `simplimei.lan`, gravado no Secret `simplimei-tls` (namespace `simplimei`).
+
+1. Ordem: primeiro `sudo provision/bootstrap.sh` (cluster), depois `sudo provision/cert-manager.sh` (CRDs + CA), por fim `scripts/deploy.sh prod` — os recursos TLS só existem depois dos CRDs. O `deploy.sh prod` falha rápido sem o ClusterIssuer `simplimei-ca`, portanto não há caminho de self-heal via deploy.sh (o self-heal do ingress-shim só se aplica a manifests aplicados manualmente).
+2. Instalação (idempotente — pode reexecutar):
+
+```bash
+sudo provision/cert-manager.sh
+```
+
+3. Deploy — o ingress patchado com TLS (`simplimei.lan`, secret `simplimei-tls`, annotation `cert-manager.io/cluster-issuer: simplimei-ca`) faz o ingress-shim criar o `Certificate` e emitir o cert automaticamente:
+
+```bash
+scripts/deploy.sh prod
+```
+
+4. Verificar a emissão (o ingress-shim cria o `Certificate` com o mesmo nome do Secret TLS — `simplimei-tls` — por isso o recurso se chama assim e não `simplimei`):
+
+```bash
+k3s kubectl -n simplimei wait --for=condition=Ready certificate/simplimei-tls --timeout=120s
+```
+
+5. Distribuir a root ao time (extraída do Secret `simplimei-root-ca`) e instalar no cliente:
+
+```bash
+k3s kubectl -n cert-manager get secret simplimei-root-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > simplimei-root-ca.crt
+```
+
+Confiança no cliente — Linux (trust store) ou por chamada (`curl`/`openssl`):
+
+```bash
+sudo cp simplimei-root-ca.crt /usr/local/share/ca-certificates/simplimei-root-ca.crt && sudo update-ca-certificates
+curl --cacert simplimei-root-ca.crt https://simplimei.lan/api/health
+```
+
+6. Smoke-test de **outra máquina da rede que não a VM do cluster** (outro segmento/notebook da LAN), com `H=simplimei.lan` e a root exportada no passo 5 — resolução, porta, cadeia e validade. Definição de "de fora da rede" neste ambiente: outra máquina do segmento que roteia até a VM (não a VM, não de dentro do cluster); hotspot/4G só se aplicarem quando houver exposição pública — hoje não há. `simplimei.lan` não é DNS público — aponte a entrada no cliente de teste (`/etc/hosts` com o IP da VM, ou o DNS interno da rede); sem isso o passo 1 falha e não é problema de TLS. Transporte da root da VM para o cliente: `scp <usuario>@<IP-VM>:~/simplimei-root-ca.crt .`
+
+```bash
+export H=simplimei.lan
+getent hosts "$H"
+nc -vz $H 443
+openssl s_client -connect $H:443 -servername $H -CAfile simplimei-root-ca.crt </dev/null 2>&1 | grep 'Verify return code'
+openssl s_client -connect $H:443 -servername $H </dev/null 2>/dev/null | openssl x509 -noout -issuer -dates -checkend 604800
+curl -sS -o /dev/null -w '%{http_code} tls_verify=%{ssl_verify_result}\n' --cacert simplimei-root-ca.crt https://$H/api/health
+```
+
+`Verify return code` deve ser `0 (ok)`, `tls_verify=0` e `-checkend 604800` sai 0 (válido por mais de 7 dias). `getent hosts` honra o `/etc/hosts` (o `dig` não — só DNS). Nunca use `curl -k` como evidência — sem a root confiável, um MITM passaria no teste. Registrar na issue os outputs literais de issuer/notAfter/tls_verify.
+
+Porta 80 continua atendendo em claro por default do Traefik (sem redirect HTTP→HTTPS) — acesse sempre por `https://`; redirect é escopo futuro (`docs/tls-research.md` §6). Não é defeito deste aceite.
+
+Confirmações de renovação (colete junto com as evidências): `notAfter`/`renewalTime` do leaf e a checagem de que a política da root é honrada:
+
+```bash
+k3s kubectl -n simplimei get certificate simplimei-tls -o jsonpath='{.status.notAfter}{" renewalTime="}{.status.renewalTime}{"\n"}'
+k3s kubectl explain certificate.spec.renewal
+k3s kubectl -n cert-manager get certificate simplimei-root-ca -o jsonpath='{.spec.renewal.policy}{"\n"}'
+```
+
+7. Troubleshoot: emissão travada — ver o `Certificate` e o evento real do `describe` (o leaf padrão tem validade de 90d e o cert-manager renova a 2/3 da vida, ~60d, sem intervenção):
+
+```bash
+k3s kubectl get certificate -A
+k3s kubectl -n simplimei describe certificate simplimei-tls
+k3s kubectl logs -n cert-manager deploy/cert-manager
+```
+
+Se o cert não é emitido: confira a annotation `cert-manager.io/cluster-issuer` no ingress (`k3s kubectl -n simplimei get ingress -o yaml`) e se os CRDs existem (`k3s kubectl get clusterissuer`). Reemissão do leaf (o ingress-shim recria): `k3s kubectl -n simplimei delete certificate simplimei-tls`. A root não renova sozinha (`renewal.policy: Disabled` por decisão — renovar geraria nova chave sem reemitir os leafs): trocá-la exige reemitir a root, redistribuir o `.crt` e reemitir os leafs.
+
+Arquitetura e alternativas: `docs/tls-research.md` (por que CA interna vs Traefik ACME/Let's Encrypt). Nota: o `spec.tls` do ingress seleciona o certificado por SNI; a habilitação de TLS em si vem do default do chart Traefik do K3s (`websecure` com TLS ativo).
 
 ## Backup / Restore
 
-_(a preencher)_
+Backup automático do banco (issue #27): `scripts/backup-postgres.sh` faz dump lógico via `exec` no StatefulSet (usuário lido do Secret `simplimei-backend`), retém os N mais recentes e opcionalmente copia para fora da VM. Sem `--yes`/confirmação porque backup não é destrutivo; restore exige `--yes`.
+
+1. Backup manual imediato:
+
+```bash
+sudo BACKUP_DIR=/var/backups/simplimei-postgres RETENTION=7 scripts/backup-postgres.sh
+```
+
+2. Agendamento diário (cron no host, 03h) — ajuste o caminho absoluto do script para onde o repo está clonado na VM e o `BACKUP_REMOTE`:
+
+```bash
+sudo cp provision/cron.d/postgres-backup.example /etc/cron.d/postgres-backup
+sudo chmod 644 /etc/cron.d/postgres-backup
+```
+
+3. Verificação do agendamento (dumps + log):
+
+```bash
+ls -l /var/backups/simplimei-postgres
+tail -n 20 /var/log/postgres-backup.log
+```
+
+4. Cópia para fora da VM (quando `BACKUP_REMOTE` vazio, só existe cópia local — não protege contra perda do disco):
+
+```bash
+sudo BACKUP_REMOTE=user@host:/path/backups scripts/backup-postgres.sh
+```
+
+5. Escalar backend para 0 (janela de manutenção):
+
+```bash
+k3s kubectl -n simplimei scale deploy/backend --replicas=0
+```
+
+6. Aguardar terminação:
+
+```bash
+k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s
+```
+
+7. Dry-run do plano:
+
+```bash
+sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql
+```
+
+8. Restore (`--yes` executa; faz pre-backup salvo `--no-pre-backup`; recusa com backend vivo salvo `--allow-live-backend`):
+
+```bash
+sudo scripts/restore-postgres.sh /var/backups/simplimei-postgres/backup-projeto_es-<DATA>.sql --yes
+```
+
+9. Verificação pós-restore:
+
+```bash
+k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" -d projeto_es -c '\dt'
+```
+
+10. Voltar backend:
+
+```bash
+k3s kubectl -n simplimei scale deploy/backend --replicas=1
+```
+
+11. Aguardar rollout:
+
+```bash
+k3s kubectl -n simplimei rollout status deploy/backend --timeout=120s
+```
+
+12. Saúde da aplicação: `/api/health/db` retorna 200.
+
+Notas: backup/restore miram o overlay `prod` (o `local` usa `emptyDir` efêmero); dump manual legado (`pg_dump ... > backup-*.sql`) segue válido como fallback; alternativa em disaster recovery: snapshot do PVC `data-postgres-0` na StorageClass (quando suportado), sempre com o Postgres parado.
+
+Backup da CA interna (material crítico — fora da VM e fora do Git): quem tem a `ca.key` pode emitir certificados confiáveis por 10 anos; perder o cluster (ou `kubectl delete -f cert-manager.yaml`, que apaga o namespace `cert-manager`) força nova root + reemissão de tudo + redistribuição do `.crt` ao time.
+
+```bash
+(umask 077 && k3s kubectl -n cert-manager get secret simplimei-root-ca -o yaml > simplimei-root-ca.secret.yaml)
+# copie para o mesmo cofre offline do arquivo .env do backend; nunca distribua este arquivo a clientes
+```
+
+## Observabilidade
+
+Stack no namespace `observability` (issue infra#1): Prometheus + Alertmanager + Grafana para métricas/alertas e Fluent Bit + Loki para logs. Arquitetura, versões, retenção e limites: `docs/observability.md`.
+
+1. Instalação (idempotente — pode reexecutar; depois do bootstrap e, para TLS no Grafana, do cert-manager):
+
+```bash
+sudo provision/observability.sh   # ou defina KUBECONFIG com acesso ao cluster
+```
+
+2. Na primeira execução o script gera a senha do usuário `admin` do Grafana e a imprime uma única vez (guardar no cofre do time). Recuperar depois:
+
+```bash
+k3s kubectl -n observability get secret grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+3. Acesso do time: `https://grafana.simplimei.lan` em outra máquina da LAN (entrada em `/etc/hosts` + root CA instalada — §TLS/HTTPS, passo 5). Alternativa local (sem DNS):
+
+```bash
+k3s kubectl -n observability port-forward svc/grafana 3000:3000
+```
+
+4. Verificação da stack (pods, PVCs e certificado do Grafana):
+
+```bash
+k3s kubectl -n observability get pods,pvc
+k3s kubectl -n observability get certificate grafana-tls   # NotFound sem o §TLS instalado
+```
+
+5. Verificação das métricas (targets que devem estar `up`; `cert-manager` só existe se o §TLS foi instalado):
+
+```bash
+k3s kubectl -n observability port-forward svc/prometheus 9090:9090   # deixe em outro terminal
+curl -s localhost:9090/api/v1/targets | jq -r '.data.activeTargets[] | "\(.labels.job) \(.health)"'
+```
+
+6. Verificação dos logs (Loki pronto e streams chegando; consultas no Grafana → Explore → Loki):
+
+```bash
+k3s kubectl -n observability port-forward svc/loki 3100:3100   # deixe em outro terminal
+curl -s localhost:3100/ready
+curl -sG localhost:3100/loki/api/v1/labels
+```
+
+7. Entrega e resposta a alertas (I4): o Alertmanager envia para o webhook do Secret `alertmanager-webhook` (fora do Git). Matriz alerta→ação e limites: `docs/auto-remediation.md`.
+
+7.1. Crie/atualize o Secret e aplique a stack (idempotente; sem `ALERT_WEBHOOK_URL` e sem Secret, o script falha rápido):
+
+```bash
+sudo ALERT_WEBHOOK_URL=<sua-url-real> provision/observability.sh
+```
+
+Não recrie o Secret com uma URL de exemplo quando ele já existe: `apply` sobrescreve a URL de produção.
+
+7.2. Confirme que o Alertmanager montou o Secret (redija a URL antes de colar a evidência):
+
+```bash
+k3s kubectl -n observability exec deploy/alertmanager -- cat /etc/alertmanager/secrets/url
+```
+
+7.3. Em outro terminal, abra o port-forward:
+
+```bash
+k3s kubectl -n observability port-forward svc/alertmanager 9093:9093
+```
+
+7.4. Dispare um alerta sintético com TTL de 2 minutos:
+
+```bash
+curl -XPOST localhost:9093/api/v2/alerts -H 'Content-Type: application/json' \
+  -d "[{\"labels\":{\"alertname\":\"TesteI4\",\"severity\":\"critical\"},\"annotations\":{\"summary\":\"teste I4\"},\"endsAt\":\"$(date -u -d '+2 min' +%Y-%m-%dT%H:%M:%SZ)\"}]"
+```
+
+7.5. Confirme o alerta ativo e, após o TTL, o resolved no destino (`send_resolved: true`) — a prova é a mensagem recebida, não o 200 do POST. O resolved chega no próximo `group_interval` (5 min), até ~6 min após o disparo; anote os timestamps das duas mensagens:
+
+```bash
+curl -s localhost:9093/api/v2/alerts
+```
+
+7.6. Ações manuais allowlistadas (dry-run por padrão; `--yes` para mutar):
+
+```bash
+k3s kubectl get certificate -A   # nome do objeto Certificate (não do Secret)
+scripts/remediate.sh target-restart prometheus
+scripts/remediate.sh cert-reissue simplimei/simplimei-tls
+```
+
+8. Mudanças de configuração (scrape/regras/Alertmanager/Loki/Fluent Bit/datasources): editar e rodar `sudo provision/observability.sh` — o script aplica e reinicia só os componentes cuja config mudou. Dashboards JSON recarregam sozinhos em até 30s (`updateIntervalSeconds`), sem restart. Se precisar reiniciar manualmente:
+
+```bash
+k3s kubectl -n observability rollout restart deployment/prometheus deployment/alertmanager deployment/loki deployment/grafana
+k3s kubectl -n observability rollout restart daemonset/fluent-bit
+```
+
+9. Troubleshoot: pod não sobe ou dashboard/datasource ausente — logs dos componentes; painel vazio com `TargetDown` indica scrape quebrado (ver passo 5); "sem logs" no Loki, conferir o Fluent Bit e o volume `/var/log` do nó:
+
+```bash
+k3s kubectl -n observability logs ds/fluent-bit --tail=50
+k3s kubectl -n observability logs deployment/grafana --tail=50
+k3s kubectl -n observability logs deployment/prometheus --tail=50
+```
+
+10. Disco: a retenção protege o volume do nó (Prometheus 4 GB/15d; Loki 7d/compactor). Se o disco encher, o primeiro sintoma é o Loki/Prometheus reiniciando — ver `k3s kubectl -n observability get pvc` e os eventos do pod antes de aumentar os PVCs (a StorageClass `local-path` não expande).
 
 ## Operação (restart, logs, monitoramento, incidentes)
 
-_(a preencher)_
+_(procedimento de restart testado em K3s `v1.37.2+k3s1` efêmero: `rollout restart` → `rollout status` OK, pod novo `Running 1/1`, logs acessíveis; evidências na issue Projeto-ES-2026-2-G1/.github#22)_
+
+### Restart do backend
+
+1. `k3s kubectl -n simplimei rollout restart deployment/backend`
+2. `k3s kubectl -n simplimei rollout status deployment/backend --timeout=180s` — só retorna quando o pod novo está Ready (o antigo desliga depois).
+3. Verificação: `k3s kubectl -n simplimei get pods -l app=backend` (novo `Running 1/1`, antigo some após `Terminating`).
+
+### Logs
+
+- `k3s kubectl -n simplimei logs deployment/backend --tail=100 -f` (tempo real)
+- Pod que caiu: `k3s kubectl -n simplimei logs -l app=backend --previous --tail=100`
+
+### Monitoramento
+
+- `k3s kubectl -n simplimei get pods,svc,ingress` e `k3s kubectl get nodes`
+- Métricas/dashboards: `docs/observability.md` (Grafana); alertas: `docs/auto-remediation.md`
+
+### Incidentes
+
+- Backend fora do ar: pods → logs → `rollout restart`; se persistir, volte a imagem anterior com `k3s kubectl -n simplimei rollout undo deployment/backend`.
+- Postgres: rotação de credenciais (§Banco de dados) e dump/restore (§Backup / Restore).

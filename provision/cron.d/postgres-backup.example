@@ -1,0 +1,19 @@
+# Exemplo de cron para backup diário do PostgreSQL do SimpliMEI.
+# Issue #27 (.github): backup automático via scripts/backup-postgres.sh.
+#
+# Instalação:
+#   sudo cp provision/cron.d/postgres-backup.example /etc/cron.d/postgres-backup
+#   sudo chmod 644 /etc/cron.d/postgres-backup
+#
+# Ajuste BACKUP_REMOTE para copiar o dump para fora da VM
+# (ex.: user@host:/path/backups). Deixe BACKUP_REMOTE vazio para manter
+# apenas cópia local. Ajuste também o caminho absoluto do script abaixo
+# para onde o repo está clonado na VM.
+#
+# Verificação:
+#   ls -l /var/backups/simplimei-postgres
+#   tail -f /var/log/postgres-backup.log
+#
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+0 3 * * * root BACKUP_DIR=/var/backups/simplimei-postgres RETENTION=7 BACKUP_REMOTE= /opt/simplimei/infra/scripts/backup-postgres.sh >> /var/log/postgres-backup.log 2>&1

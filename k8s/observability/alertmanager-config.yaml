@@ -1,0 +1,43 @@
+# Roteamento do Alertmanager. Entrega externa via webhook (Secret `alertmanager-webhook`, fora do Git).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alertmanager-config
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: alertmanager
+    app.kubernetes.io/part-of: observability
+data:
+  alertmanager.yml: |
+    global:
+      resolve_timeout: 5m
+
+    route:
+      receiver: webhook
+      group_by:
+        - alertname
+        - namespace
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+      routes:
+        - receiver: webhook
+          matchers:
+            - severity="critical"
+          repeat_interval: 1h
+
+    receivers:
+      - name: webhook
+        webhook_configs:
+          - url_file: /etc/alertmanager/secrets/url
+            send_resolved: true
+
+    inhibit_rules:
+      # Backend/Postgres fora mascaram restarts correlato; TargetDown fica fora:
+      # up{job} não tem label namespace, então equal:[namespace] nunca casaria.
+      - source_matchers:
+          - alertname=~"BackendUnavailable|PostgresUnavailable"
+        target_matchers:
+          - alertname="PodCrashLooping"
+        equal:
+          - namespace

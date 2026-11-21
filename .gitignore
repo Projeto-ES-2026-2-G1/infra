@@ -5,6 +5,9 @@ secrets*.env
 *.pem
 *.key
 *.p12
+# backup da CA interna (runbook §Backup) — material crítico, só fora do repo
+simplimei-root-ca.secret.yaml
+simplimei-root-ca.crt
 core
 core.*
 *.core
@@ -17,3 +20,8 @@ node_modules/
 # artefatos locais
 *.log
 tmp/
+app.jar
+
+# dumps do PostgreSQL — backups lógicos nunca devem ser versionados
+*.sql
+*.sql.gz
