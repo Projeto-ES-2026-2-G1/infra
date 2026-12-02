@@ -21,8 +21,11 @@ Opções:
   --yes              executa o restore (sem isso é dry-run)
   --no-pre-backup    não faz backup de segurança antes do restore
   --allow-live-backend
-                     prossegue mesmo com réplicas do backend prontas
-                     (por padrão o restore recusa: use janela de manutenção)
+                     prossegue mesmo com réplicas do backend vivas (por padrão o
+                     restore recusa: use janela de manutenção). NÃO contorna erro
+                     de verificação do backend: falha de API/RBAC/rede aborta
+                     sempre (fail-closed, sem retry). Pods Terminating contam
+                     como vivos; espere-os sumirem antes do --yes.
   --help             exibe esta ajuda
 EOF
 }
@@ -70,25 +73,68 @@ fi
 
 command -v base64 >/dev/null 2>&1 || die "base64 é obrigatório (instale coreutils)"
 command -v flock >/dev/null 2>&1 || die "flock é obrigatório (instale util-linux)"
+command -v awk >/dev/null 2>&1 || die "awk é obrigatório (instale awk/gawk)"
 
-# Retorna número de réplicas/pods do backend prontos; retorna 1 se não conseguir consultar.
+# backend_live_count — ecoa no stdout a contagem "viva" do backend.
+# 0 = deploy/backend ausente; 1 = não foi possível verificar (fail-closed, sem retry).
+# "vivo" = spec.replicas > 0, ou status.replicas/readyReplicas > 0, ou pods do seletor.
+# O seletor vem de .spec.selector.matchLabels; matchExpressions aborta explícito.
+# Pods Terminating/pendentes contam como vivos (por isso o passo 6 do runbook é
+# obrigatório antes do --yes). Falha de consulta (API/RBAC/rede/timeout) sempre
+# retorna 1 — --allow-live-backend não contorna erro de verificação.
 backend_live_count() {
-  local status replicas ready_replicas pod_count
-  # deploy ausente (ex.: ambiente sem backend) = zero réplicas; só falha
-  # se nem os pods puderem ser listados (cluster acessível, verificado acima).
-  status="$($KUBECTL -n simplimei get deploy/backend -o jsonpath='{.status.replicas}{" "}{.status.readyReplicas}' 2>/dev/null)" || status=""
-  read -r replicas ready_replicas <<< "$status"
-  for val in "$replicas" "$ready_replicas"; do
+  local out name spec replicas ready selector expressions pods val
+
+  # 404 suprimido por --ignore-not-found; auth/RBAC/rede/timeout saem != 0.
+  if ! out="$($KUBECTL -n simplimei get deploy/backend --ignore-not-found \
+      -o 'go-template={{.metadata.name}}|{{.spec.replicas}}|{{.status.replicas}}|{{.status.readyReplicas}}|{{range $k,$v := .spec.selector.matchLabels}}{{$k}}={{$v}},{{end}}|{{range .spec.selector.matchExpressions}}x{{end}}')"; then
+    printf '[restore] erro: falha ao consultar deploy/backend (ver stderr do kubectl)\n' >&2
+    return 1
+  fi
+  [ -n "$out" ] || { printf '0\n'; return 0; }
+
+  # '|' não é IFS-whitespace: preserva campos vazios (omitempty) no scale 0.
+  # read guardado: errexit é suspenso quando a função roda em contexto de condição.
+  IFS='|' read -r name spec replicas ready selector expressions <<< "$out" || {
+    printf '[restore] erro: saída inesperada do kubectl para deploy/backend\n' >&2
+    return 1
+  }
+  [ -n "$name" ] || { printf '[restore] erro: saída vazia/inesperada do kubectl para deploy/backend\n' >&2; return 1; }
+  selector="${selector%,}"
+
+  # go-template rende "<no value>" para campos ausentes; normaliza para "".
+  # spec ausente = default 1 do apiserver; >0 fecha corrida de deploy recém-criado.
+  [ "$spec" = "<no value>" ] && spec=""
+  [ "$replicas" = "<no value>" ] && replicas=""
+  [ "$ready" = "<no value>" ] && ready=""
+  [ -n "$spec" ] || spec=1
+  case "$spec" in
+    *[!0-9]*) printf '[restore] erro: .spec.replicas inválido em deploy/backend: %s\n' "$spec" >&2; return 1 ;;
+  esac
+  if [ "$spec" -gt 0 ]; then printf '%s\n' "$spec"; return 0; fi
+
+  for val in "$replicas" "$ready"; do
     case "$val" in
       ''|*[!0-9]*) ;;
-      *) [ "$val" -gt 0 ] && { printf '%s\n' "$val"; return 0; } ;;
+      *) if [ "$val" -gt 0 ]; then printf '%s\n' "$val"; return 0; fi ;;
     esac
   done
-  pod_count="$($KUBECTL -n simplimei get pods -l app=backend --no-headers 2>/dev/null | wc -l)" || return 1
-  case "$pod_count" in
-    ''|*[!0-9]*) printf '0\n' ;;
-    *) printf '%s\n' "$pod_count" ;;
-  esac
+
+  [ -z "$expressions" ] || {
+    printf '[restore] erro: deploy/backend usa .spec.selector.matchExpressions; apenas matchLabels é suportado\n' >&2
+    return 1
+  }
+  [ -n "$selector" ] || {
+    printf '[restore] erro: deploy/backend sem .spec.selector.matchLabels\n' >&2
+    return 1
+  }
+
+  if ! pods="$($KUBECTL -n simplimei get pods -l "$selector" -o name)"; then
+    printf '[restore] erro: falha ao listar pods (seletor %s; ver stderr do kubectl)\n' "$selector" >&2
+    return 1
+  fi
+  # -o name sem header; "No resources found" vai para stderr; exit != 0 já foi checado.
+  printf '%s\n' "$pods" | awk '/^pod\// { n++ } END { print n + 0 }'
 }
 
 # --- preflight ---------------------------------------------------------------
@@ -129,15 +175,33 @@ if ! $YES; then
   fi
   log "dry-run: restore: cat \"$DUMP_FILE\" | $KUBECTL -n simplimei exec -i statefulset/postgres -- psql --single-transaction -v ON_ERROR_STOP=1 -U \"$PGUSER\" -d projeto_es"
   log "dry-run: pós-check: $KUBECTL -n simplimei exec statefulset/postgres -- psql -U \"$PGUSER\" -d projeto_es -c '\\dt'"
-  if LIVE_COUNT="$(backend_live_count)" && [ "$LIVE_COUNT" -gt 0 ]; then
-    log "aviso: backend vivo — --yes exigirá --allow-live-backend ou scale --replicas=0"
+  verify_ok=1
+  if ! LIVE_COUNT="$(backend_live_count)"; then
+    log "aviso: não foi possível verificar o estado do backend; --yes abortará até a consulta voltar a funcionar"
+    verify_ok=0
+    LIVE_COUNT=0
   fi
-  log "ok: plano exibido (dry-run; use --yes para executar)"
+  case "$LIVE_COUNT" in
+    ''|*[!0-9]*) die "contagem inválida de backend (${LIVE_COUNT:-vazio}); abortando" ;;
+  esac
+  if [ "$verify_ok" -eq 1 ] && [ "$LIVE_COUNT" -gt 0 ]; then
+    log "aviso: backend vivo ($LIVE_COUNT réplica(s)/pod(s)) — --yes exigirá --allow-live-backend ou scale --replicas=0"
+  fi
+  if [ "$verify_ok" -eq 1 ]; then
+    log "ok: plano exibido (dry-run; use --yes para executar)"
+  else
+    log "plano exibido com ressalvas: estado do backend NÃO verificado; --yes abortará"
+  fi
   exit 0
 fi
 
 # --- backend vivo: recusa por padrão -----------------------------------------
-LIVE_COUNT="$(backend_live_count)" || die "não foi possível verificar réplicas do backend"
+if ! LIVE_COUNT="$(backend_live_count)"; then
+  die "não foi possível verificar réplicas do backend (fail-closed; veja o erro acima)"
+fi
+case "$LIVE_COUNT" in
+  ''|*[!0-9]*) die "contagem inválida de backend (${LIVE_COUNT:-vazio}); abortando" ;;
+esac
 if [ "$LIVE_COUNT" -gt 0 ]; then
   if ! $ALLOW_LIVE; then
     die "backend vivo ($LIVE_COUNT réplica(s)/pod(s)) — pare o backend (janela de manutenção) ou repita com --allow-live-backend"
