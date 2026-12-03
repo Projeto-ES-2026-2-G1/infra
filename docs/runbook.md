@@ -187,14 +187,20 @@ Registre o SHA do commit, o SHA256 do jar e os SHA256 de
 k3d cluster create dpop-lab --image rancher/k3s:v1.37.2-k3s1 --no-lb
 export KUBECONFIG="$(k3d kubeconfig write dpop-lab)"
 kubectl wait --for=condition=Ready node --all --timeout=180s
+k3d image import backend-ci-local:73 -c dpop-lab
 NODE_IP="$(docker inspect k3d-dpop-lab-server-0 --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')"
 kubectl -n kube-system get svc traefik
 ```
 
+Import the locally built image into the K3s containerd runtime before applying
+the lab overlay: its `imagePullPolicy: Never` deliberately prevents registry
+pulls. Repeat `k3d image import` after recreating the cluster.
+
 O caminho é `node:443 -> svclb-traefik -> Traefik`, sem LB extra do k3d. Se
 `NODE_IP:443` não responder no seu Docker, recrie com
 `-p 443:443@loadbalancer -p 80:80@loadbalancer` e use
-`RESOLVE=simplimei.lan:443:127.0.0.1`; registre o hop adicional na evidência.
+`RESOLVE=simplimei.lan:443:127.0.0.1`; registre o hop adicional na evidência
+e importe novamente a imagem no cluster recriado.
 
 3. Gere a CA/leaf de laboratório com SAN `simplimei.lan` e crie o Secret TLS
    (não use cert-manager no lab):
