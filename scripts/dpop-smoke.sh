@@ -1,0 +1,357 @@
+#!/usr/bin/env bash
+# Smoke DPoP fim a fim pelo Ingress Traefik (issue #73).
+#
+# Prova que o `htu` assinado pelo cliente coincide com a URL reconstruída pelo
+# backend atrás do Ingress, e que cabeçalhos encaminhados pelo cliente não
+# substituem os valores do proxy. As provas são geradas pelo script oficial do
+# backend (`scripts/dpop-proof.mjs`); o helper local só assina `htu` literal
+# com porta default explícita (`:443`), que o WHATWG URL remove.
+#
+# Requisitos: bash, curl, jq, node >= 18, acesso ao backend (logs) e à CA usada
+# pelo Ingress. Nunca use `-k`. Nenhum token/prova/senha é impresso.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+RAW_PROOF_SCRIPT="$ROOT/scripts/dpop-proof-raw.mjs"
+NODE_BIN="${NODE_BIN:-node}"
+
+usage() {
+  cat >&2 <<'EOF'
+uso: SMOKE_ENV=lab|prod BASE_URL=https://host CA_CERT=ca.crt \
+       SMOKE_DIRECT_URL=http://127.0.0.1:18080 SMOKE_LOG_CMD='kubectl ...' \
+       [BACKEND_DIR=/caminho/backend | DPOP_PROOF_SCRIPT=/caminho/dpop-proof.mjs] \
+       [SMOKE_REGISTER=1] [SMOKE_IDENTIFIER=... SMOKE_PASSWORD=...] \
+       [RESOLVE=host:443:ip] [SMOKE_ALLOW_NO_LOG_CHECK=1] \
+       ./scripts/dpop-smoke.sh
+EOF
+  exit 2
+}
+
+die() { printf '[smoke] erro: %s\n' "$*" >&2; exit 2; }
+need() { command -v "$1" >/dev/null 2>&1 || die "comando não encontrado: $1"; }
+
+SMOKE_ENV="${SMOKE_ENV:-}"
+BASE_URL="${BASE_URL:-}"
+CA_CERT="${CA_CERT:-}"
+RESOLVE="${RESOLVE:-}"
+SMOKE_REGISTER="${SMOKE_REGISTER:-0}"
+SMOKE_IDENTIFIER="${SMOKE_IDENTIFIER:-}"
+SMOKE_PASSWORD="${SMOKE_PASSWORD:-}"
+SMOKE_DIRECT_URL="${SMOKE_DIRECT_URL:-}"
+SMOKE_LOG_CMD="${SMOKE_LOG_CMD:-}"
+SMOKE_ALLOW_NO_LOG_CHECK="${SMOKE_ALLOW_NO_LOG_CHECK:-0}"
+
+[ -n "$SMOKE_ENV" ] || usage
+case "$SMOKE_ENV" in lab|prod) ;; *) die "SMOKE_ENV deve ser lab ou prod" ;; esac
+[ -n "$BASE_URL" ] || usage
+[[ "$BASE_URL" == https://* ]] || die "BASE_URL deve ser https://..."
+[ -n "$CA_CERT" ] || die "CA_CERT é obrigatório (sem -k)"
+[ -r "$CA_CERT" ] || die "CA_CERT não encontrado: $CA_CERT"
+
+if [ -z "${DPOP_PROOF_SCRIPT:-}" ]; then
+  [ -n "${BACKEND_DIR:-}" ] || die "defina BACKEND_DIR (repo backend) ou DPOP_PROOF_SCRIPT"
+  DPOP_PROOF_SCRIPT="$BACKEND_DIR/scripts/dpop-proof.mjs"
+fi
+[ -r "$DPOP_PROOF_SCRIPT" ] || die "dpop-proof.mjs não encontrado: $DPOP_PROOF_SCRIPT"
+[ -r "$RAW_PROOF_SCRIPT" ] || die "helper não encontrado: $RAW_PROOF_SCRIPT"
+[ -n "$SMOKE_DIRECT_URL" ] || die "SMOKE_DIRECT_URL é obrigatório (port-forward do backend para os casos 17-20)"
+[ -n "$SMOKE_LOG_CMD" ] || [ "$SMOKE_ALLOW_NO_LOG_CHECK" = "1" ] || \
+  die "SMOKE_LOG_CMD é obrigatório para correlacionar o motivo de cada 401 (ou SMOKE_ALLOW_NO_LOG_CHECK=1 apenas para depuração)"
+
+need curl
+need jq
+need sha256sum
+if [ "$NODE_BIN" = "node" ]; then need node; fi
+
+BASE_URL="${BASE_URL%/}"
+[[ "$BASE_URL" != *'?'* && "$BASE_URL" != *'#'* ]] || die "BASE_URL deve ser apenas a origem, sem query/fragment"
+PUBLIC_AUTHORITY="${BASE_URL#https://}"
+case "$PUBLIC_AUTHORITY" in */*) die "BASE_URL deve ser apenas a origem (sem path)" ;; esac
+PUBLIC_HOST="${PUBLIC_AUTHORITY%%:*}"
+[ -n "$PUBLIC_HOST" ] || die "não foi possível extrair o host de BASE_URL"
+PUBLIC_ORIGIN="https://$PUBLIC_HOST"
+
+if [ "$SMOKE_ENV" = "prod" ] && [ "$SMOKE_REGISTER" = "1" ]; then
+  die "SMOKE_REGISTER=1 é proibido em produção"
+fi
+if [ "$SMOKE_REGISTER" = "1" ]; then
+  [ "$SMOKE_ENV" = "lab" ] || die "registro só é permitido no laboratório"
+else
+  [ -n "$SMOKE_IDENTIFIER" ] && [ -n "$SMOKE_PASSWORD" ] || \
+    die "modo login-only exige SMOKE_IDENTIFIER e SMOKE_PASSWORD"
+fi
+
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/dpop-smoke.XXXXXX")"
+export DPOP_KEY_FILE="$WORKDIR/dpop-key.json"
+cleanup() { rm -rf "$WORKDIR"; }
+trap cleanup EXIT
+
+CURL=(curl -sS --http1.1 --noproxy '*' --cacert "$CA_CERT" \
+      -o "$WORKDIR/body" -D "$WORKDIR/headers" -w '%{http_code}')
+if [ -n "$RESOLVE" ]; then CURL+=(--resolve "$RESOLVE"); fi
+
+PASSED=0
+FAILED=0
+FAILURES=()
+
+record_pass() {
+  PASSED=$((PASSED + 1))
+  printf 'PASS case=%-3s %-44s status=%s expected=%s dpop_header=%s reason=%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "${6:-}"
+}
+record_fail() {
+  FAILED=$((FAILED + 1))
+  FAILURES+=("$1")
+  printf 'FAIL case=%-3s %-44s status=%s expected=%s dpop_header=%s reason=%s\n' \
+    "$1" "$2" "$3" "$4" "$5" "${6:-}" >&2
+}
+record_info() {
+  printf 'INFO case=%-3s %-44s status=%s (diagnóstico, não-gate) reason=%s\n' \
+    "$1" "$2" "$3" "${4:-}"
+}
+
+has_dpop_header() { grep -qi '^www-authenticate:[[:space:]]*DPoP algs="ES256"' "$WORKDIR/headers"; }
+
+log_count() {
+  [ -n "$SMOKE_LOG_CMD" ] || { printf '0'; return; }
+  bash -c "$SMOKE_LOG_CMD" 2>/dev/null | grep -F -c "Request rejected: DPoP proof $1" || true
+}
+
+wait_log_increase() {
+  local reason="$1" before="$2" now
+  for _ in 1 2 3 4 5; do
+    now="$(log_count "$reason")"
+    if [ "${now:-0}" -gt "${before:-0}" ]; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+make_proof() {
+  local method="$1" url="$2" token="${3:-}"
+  if [ -n "$token" ]; then
+    "$NODE_BIN" "$DPOP_PROOF_SCRIPT" "$method" "$url" "$token"
+  else
+    "$NODE_BIN" "$DPOP_PROOF_SCRIPT" "$method" "$url"
+  fi
+}
+
+make_raw_proof() {
+  local method="$1" url="$2" token="${3:-}"
+  if [ -n "$token" ]; then
+    "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url" "$token"
+  else
+    "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url"
+  fi
+}
+
+# do_case <id> <nome> <status_esperado> <motivo_log|""> <metodo> <url> <body> <token> <proof> [curl args...]
+do_case() {
+  local id="$1" name="$2" expected="$3" expected_reason="$4"
+  local method="$5" url="$6" data="$7" token="$8" proof="$9"
+  shift 9
+  local -a extra=("$@")
+  local -a cmd=("${CURL[@]}" -X "$method" -H 'Accept: application/json')
+  [ -n "$data" ] && cmd+=(-H 'Content-Type: application/json' --data "$data")
+  [ -n "$proof" ] && cmd+=(-H "DPoP: $proof")
+  [ -n "$token" ] && cmd+=(-H "Authorization: DPoP $token")
+  cmd+=("${extra[@]}" "$url")
+
+  local before=0
+  if [ -n "$expected_reason" ]; then before="$(log_count "$expected_reason")"; fi
+
+  local status
+  if ! status="$("${cmd[@]}")"; then status=000; fi
+
+  local header=no
+  if has_dpop_header; then header=yes; fi
+
+  if [ "$status" != "$expected" ]; then
+    record_fail "$id" "$name" "$status" "$expected" "$header" "$expected_reason"
+    return 0
+  fi
+  if [ "$expected" = "401" ] && [ "$header" != "yes" ]; then
+    record_fail "$id" "$name" "$status" "$expected" "$header" "$expected_reason"
+    return 0
+  fi
+  if [ "$expected" = "404" ] && [ "$header" = "yes" ]; then
+    record_fail "$id" "$name" "$status" "$expected" "$header" "404 com WWW-Authenticate DPoP"
+    return 0
+  fi
+  if [ -n "$expected_reason" ] && [ "$SMOKE_ALLOW_NO_LOG_CHECK" != "1" ]; then
+    if ! wait_log_increase "$expected_reason" "$before"; then
+      record_fail "$id" "$name" "$status" "$expected" "$header" "log:$expected_reason não observado"
+      return 0
+    fi
+  fi
+  record_pass "$id" "$name" "$status" "$expected" "$header" "$expected_reason"
+}
+
+# do_diagnostic <id> <nome> <metodo> <url> <token> <proof> [curl args...]
+do_diagnostic() {
+  local id="$1" name="$2" method="$3" url="$4" token="$5" proof="$6"
+  shift 6
+  local -a extra=("$@")
+  local -a cmd=("${CURL[@]}" -X "$method" -H 'Accept: application/json')
+  [ -n "$proof" ] && cmd+=(-H "DPoP: $proof")
+  [ -n "$token" ] && cmd+=(-H "Authorization: DPoP $token")
+  cmd+=("${extra[@]}" "$url")
+  local status
+  if ! status="$("${cmd[@]}")"; then status=000; fi
+  local header=no
+  if has_dpop_header; then header=yes; fi
+  local reason="status observado; header=$header"
+  record_info "$id" "$name" "$status" "$reason"
+  DIAG_OBSERVED+=("$id:$status")
+}
+DIAG_OBSERVED=()
+
+printf '[smoke] env=%s base=%s direct=%s\n' "$SMOKE_ENV" "$PUBLIC_ORIGIN" "$SMOKE_DIRECT_URL"
+printf '[smoke] proof_script_sha256=%s raw_helper_sha256=%s\n' \
+  "$(sha256sum "$DPOP_PROOF_SCRIPT" | cut -d' ' -f1)" \
+  "$(sha256sum "$RAW_PROOF_SCRIPT" | cut -d' ' -f1)"
+
+# 0 — preflight TLS/ingress.
+do_case 0 "health pelo ingress" 200 "" GET "$PUBLIC_ORIGIN/api/health" "" "" ""
+
+# 1/2 — registro (lab) e login.
+REGISTER_BODY=""
+if [ "$SMOKE_REGISTER" = "1" ]; then
+  RUN_ID="$(date -u +%Y%m%d%H%M%S)-$$"
+  DOCUMENT="$(date -u +%s)$(( $(od -An -N2 -tu2 /dev/urandom) % 10 ))"
+  EMAIL="smoke-${RUN_ID}@example.com"
+  PASSWORD="${SMOKE_PASSWORD:-smoke-$(openssl rand -hex 16)}"
+  IDENTIFIER="$EMAIL"
+  REGISTER_BODY="$(jq -cn --arg document "$DOCUMENT" --arg name "DPoP Smoke" \
+    --arg password "$PASSWORD" --arg email "$EMAIL" \
+    '{document:$document,name:$name,password:$password,email:$email}')"
+  PROOF_REGISTER="$(make_proof POST "$PUBLIC_ORIGIN/api/auth/register")"
+  do_case 1 "registro (lab)" 201 "" POST "$PUBLIC_ORIGIN/api/auth/register" \
+    "$REGISTER_BODY" "" "$PROOF_REGISTER"
+else
+  printf 'SKIP case=01 %-44s (SMOKE_REGISTER=0; login-only)\n' "registro (lab)"
+  IDENTIFIER="$SMOKE_IDENTIFIER"
+  PASSWORD="$SMOKE_PASSWORD"
+fi
+
+LOGIN_BODY="$(jq -cn --arg identifier "$IDENTIFIER" --arg password "$PASSWORD" \
+  '{identifier:$identifier,password:$password}')"
+PROOF_LOGIN="$(make_proof POST "$PUBLIC_ORIGIN/api/auth/login")"
+do_case 2 "login" 200 "" POST "$PUBLIC_ORIGIN/api/auth/login" \
+  "$LOGIN_BODY" "" "$PROOF_LOGIN"
+TOKEN_MAIN="$(jq -er '.token' "$WORKDIR/body")" || die "login sem token"
+
+# Segundo login: token independente para o caso de ath de outro token.
+PROOF_LOGIN_ALT="$(make_proof POST "$PUBLIC_ORIGIN/api/auth/login")"
+do_case 2b "login alternativo (setup)" 200 "" POST "$PUBLIC_ORIGIN/api/auth/login" \
+  "$LOGIN_BODY" "" "$PROOF_LOGIN_ALT"
+TOKEN_ALT="$(jq -er '.token' "$WORKDIR/body")" || die "login alternativo sem token"
+[ "$TOKEN_MAIN" != "$TOKEN_ALT" ] || die "tokens de login deveriam ser distintos"
+
+# 3 — rota protegida; id do usuário para o caso de query.
+PROOF_ME="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 3 "rota protegida" 200 "" GET "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_ME"
+USER_ID="$(jq -er '.id' "$WORKDIR/body")" || die "GET /api/auth/me não retornou id"
+
+# 4 — prova de URL interna recusada.
+PROOF_INTERNAL="$(make_proof GET 'http://backend.simplimei.svc.cluster.local:8080/api/auth/me' "$TOKEN_MAIN")"
+do_case 4 "prova de URL interna recusada" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_INTERNAL"
+
+# 5/5b — spoof de X-Forwarded-* e Forwarded com prova forjada.
+PROOF_EVIL="$(make_proof GET 'http://evil.example:8080/api/auth/me' "$TOKEN_MAIN")"
+do_case 5 "spoof X-Forwarded-* + prova forjada" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_EVIL" \
+  -H "X-Forwarded-Proto: http" -H "X-Forwarded-Host: evil.example" -H "X-Forwarded-Port: 8080"
+PROOF_EVIL_FORWARDED="$(make_proof GET 'http://evil.example:8080/api/auth/me' "$TOKEN_MAIN")"
+do_case 5b "spoof Forwarded + prova forjada" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_EVIL_FORWARDED" \
+  -H "Forwarded: host=evil.example;proto=http"
+
+# 6/6b — headers forjados não alteram a prova pública.
+PROOF_PUBLIC_SPOOF="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 6 "spoof X-Forwarded-* nao afeta prova publica" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_PUBLIC_SPOOF" \
+  -H "X-Forwarded-Proto: http" -H "X-Forwarded-Host: evil.example" -H "X-Forwarded-Port: 8080"
+PROOF_PUBLIC_FORWARDED="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 6b "spoof Forwarded nao afeta prova publica" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_PUBLIC_FORWARDED" \
+  -H "Forwarded: host=evil.example;proto=http"
+
+# 7/9/10/11 — porta e scheme cross-form.
+PROOF_HTU_443="$(make_raw_proof GET "https://$PUBLIC_HOST:443/api/auth/me" "$TOKEN_MAIN")"
+do_case 7 "htu :443 / request implicito" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_HTU_443"
+PROOF_IMPLICIT="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 8 "htu implicito / request Host :443" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_IMPLICIT" \
+  -H "Host: $PUBLIC_HOST:443"
+PROOF_BOTH_443="$(make_raw_proof GET "https://$PUBLIC_HOST:443/api/auth/me" "$TOKEN_MAIN")"
+do_case 9 "htu :443 / request Host :443" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_BOTH_443" \
+  -H "Host: $PUBLIC_HOST:443"
+PROOF_8443="$(make_proof GET "https://$PUBLIC_HOST:8443/api/auth/me" "$TOKEN_MAIN")"
+do_case 10 "porta nao-default recusada" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_8443"
+PROOF_HTTP="$(make_proof GET "http://$PUBLIC_HOST/api/auth/me" "$TOKEN_MAIN")"
+do_case 11 "scheme http recusado" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_HTTP"
+
+# 12 — query string chega à aplicação (sem query o endpoint responde 400).
+PROOF_QUERY="$(make_proof GET "$PUBLIC_ORIGIN/api/users/$USER_ID/categories" "$TOKEN_MAIN")"
+do_case 12 "query string chega a aplicacao" 200 "" GET \
+  "$PUBLIC_ORIGIN/api/users/$USER_ID/categories?context=PERSONAL" "" "$TOKEN_MAIN" "$PROOF_QUERY"
+
+# 13/14 — trailing slash divergente/coincidente.
+PROOF_SLASH_NO="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 13 "trailing slash divergente" 401 "htu mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me/" "" "$TOKEN_MAIN" "$PROOF_SLASH_NO"
+PROOF_SLASH_YES="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me/" "$TOKEN_MAIN")"
+do_case 14 "trailing slash coincidente (404 da app)" 404 "" GET \
+  "$PUBLIC_ORIGIN/api/auth/me/" "" "$TOKEN_MAIN" "$PROOF_SLASH_YES"
+if grep -Fq '404 page not found' "$WORKDIR/body"; then
+  record_fail 14 "trailing slash coincidente (404 da app)" 404 404 yes "404 do Traefik, nao da app"
+fi
+
+# 15 — replay da mesma prova do caso 3.
+do_case 15 "replay da mesma prova" 401 "replayed jti" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_ME"
+
+# 16/16b — ath ausente e ath de outro token.
+PROOF_NO_ATH="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me")"
+do_case 16 "prova sem ath" 401 "ath mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_NO_ATH"
+PROOF_ATH_OTHER="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 16b "ath de outro token" 401 "ath mismatch" GET \
+  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_ALT" "$PROOF_ATH_OTHER"
+
+# 17/18 — reverso obrigatório: prova pública direto no backend deve falhar;
+# prova da URL direta deve passar. Prova que o htu é reconstruído da requisição.
+DIRECT_ORIGIN="${SMOKE_DIRECT_URL%/}"
+DIRECT_ORIGIN="${DIRECT_ORIGIN%/api}"
+PROOF_DIRECT_REVERSE="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 17 "reverso: prova publica direto no backend" 401 "htu mismatch" GET \
+  "$DIRECT_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_DIRECT_REVERSE"
+PROOF_DIRECT_OK="$(make_proof GET "$DIRECT_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_case 18 "controle direto com htu correto" 200 "" GET \
+  "$DIRECT_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_DIRECT_OK"
+
+# 19/20 — diagnóstico da causa raiz, não-gate. Spring `native` confia em
+# 127.0.0.0/8, 10/8, 172.16/12, 192.168/16 e 169.254/16; um peer direto
+# confiável pode forjar headers por design. O gate de spoof é o caminho Traefik.
+PROOF_DIAG_PUBLIC="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+do_diagnostic 19 "diagnostico: spoof direto confiavel" GET \
+  "$DIRECT_ORIGIN/api/auth/me" "$TOKEN_MAIN" "$PROOF_DIAG_PUBLIC" \
+  -H "Host: $PUBLIC_HOST" -H "X-Forwarded-Host: $PUBLIC_HOST" \
+  -H "X-Forwarded-Proto: https" -H "Forwarded: host=$PUBLIC_HOST;proto=https"
+PROOF_DIAG_EVIL="$(make_proof GET 'http://evil.example/api/auth/me' "$TOKEN_MAIN")"
+do_diagnostic 20 "diagnostico: prova forjada direto" GET \
+  "$DIRECT_ORIGIN/api/auth/me" "$TOKEN_MAIN" "$PROOF_DIAG_EVIL" \
+  -H "Host: $PUBLIC_HOST" -H "X-Forwarded-Host: $PUBLIC_HOST" \
+  -H "X-Forwarded-Proto: https" -H "Forwarded: host=$PUBLIC_HOST;proto=https"
+
+printf '\n[smoke] resultado: %d passed, %d failed\n' "$PASSED" "$FAILED"
+if [ "$FAILED" -ne 0 ]; then
+  printf '[smoke] falhas: %s\n' "${FAILURES[*]}" >&2
+  exit 1
+fi
