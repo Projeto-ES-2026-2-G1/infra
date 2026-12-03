@@ -10,6 +10,7 @@
 # Requisitos: bash, curl, jq, node >= 18, acesso ao backend (logs) e à CA usada
 # pelo Ingress. Nunca use `-k`. Nenhum token/prova/senha é impresso.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RAW_PROOF_SCRIPT="$ROOT/scripts/dpop-proof-raw.mjs"
@@ -130,7 +131,7 @@ wait_log_increase() {
 make_proof() {
   local method="$1" url="$2" token="${3:-}"
   if [ -n "$token" ]; then
-    "$NODE_BIN" "$DPOP_PROOF_SCRIPT" "$method" "$url" "$token"
+    printf '%s' "$token" | "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url" --token-stdin
   else
     "$NODE_BIN" "$DPOP_PROOF_SCRIPT" "$method" "$url"
   fi
@@ -139,10 +140,57 @@ make_proof() {
 make_raw_proof() {
   local method="$1" url="$2" token="${3:-}"
   if [ -n "$token" ]; then
-    "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url" "$token"
+    printf '%s' "$token" | "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url" --token-stdin
   else
     "$NODE_BIN" "$RAW_PROOF_SCRIPT" "$method" "$url"
   fi
+}
+
+# Encode a value as a curl-config quoted string (JSON string syntax is compatible).
+curl_config_value() {
+  printf '%s\0' "$1" | "$NODE_BIN" -e '
+    let value = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => value += chunk);
+    process.stdin.on("end", () => process.stdout.write(JSON.stringify(value.slice(0, -1))));
+  '
+}
+
+json_object() {
+  printf '%s\0' "$@" | "$NODE_BIN" -e '
+    const values = [];
+    let value = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => {
+      value += chunk;
+      let index;
+      while ((index = value.indexOf("\0")) !== -1) {
+        values.push(value.slice(0, index));
+        value = value.slice(index + 1);
+      }
+    });
+    process.stdin.on("end", () => {
+      const [document, name, password, email] = values;
+      process.stdout.write(JSON.stringify({ document, name, password, email }));
+    });
+  '
+}
+
+login_json() {
+  printf '%s\0' "$@" | "$NODE_BIN" -e '
+    const values = [];
+    let value = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => {
+      value += chunk;
+      let index;
+      while ((index = value.indexOf("\0")) !== -1) {
+        values.push(value.slice(0, index));
+        value = value.slice(index + 1);
+      }
+    });
+    process.stdin.on("end", () => process.stdout.write(JSON.stringify({ identifier: values[0], password: values[1] })));
+  '
 }
 
 # do_case <id> <nome> <status_esperado> <motivo_log|""> <metodo> <url> <body> <token> <proof> [curl args...]
@@ -151,17 +199,23 @@ do_case() {
   local method="$5" url="$6" data="$7" token="$8" proof="$9"
   shift 9
   local -a extra=("$@")
-  local -a cmd=("${CURL[@]}" -X "$method" -H 'Accept: application/json')
-  [ -n "$data" ] && cmd+=(-H 'Content-Type: application/json' --data "$data")
-  [ -n "$proof" ] && cmd+=(-H "DPoP: $proof")
-  [ -n "$token" ] && cmd+=(-H "Authorization: DPoP $token")
-  cmd+=("${extra[@]}" "$url")
+  local config="$WORKDIR/curl-config"
+  { printf 'request = %s\n' "$(curl_config_value "$method")"
+    printf 'header = %s\n' "$(curl_config_value 'Accept: application/json')"
+    [ -n "$data" ] && { printf 'header = %s\n' "$(curl_config_value 'Content-Type: application/json')"; printf 'data = %s\n' "$(curl_config_value "$data")"; }
+    [ -n "$proof" ] && printf 'header = %s\n' "$(curl_config_value "DPoP: $proof")"
+    [ -n "$token" ] && printf 'header = %s\n' "$(curl_config_value "Authorization: DPoP $token")"
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = '-H' ] && [ "$#" -ge 2 ]; then printf 'header = %s\n' "$(curl_config_value "$2")"; shift 2
+      else shift; fi
+    done
+  } > "$config"
 
   local before=0
   if [ -n "$expected_reason" ]; then before="$(log_count "$expected_reason")"; fi
 
   local status
-  if ! status="$("${cmd[@]}")"; then status=000; fi
+  if ! status="$("${CURL[@]}" --config "$config" "$url")"; then status=000; fi
 
   local header=no
   if has_dpop_header; then header=yes; fi
@@ -192,12 +246,18 @@ do_diagnostic() {
   local id="$1" name="$2" method="$3" url="$4" token="$5" proof="$6"
   shift 6
   local -a extra=("$@")
-  local -a cmd=("${CURL[@]}" -X "$method" -H 'Accept: application/json')
-  [ -n "$proof" ] && cmd+=(-H "DPoP: $proof")
-  [ -n "$token" ] && cmd+=(-H "Authorization: DPoP $token")
-  cmd+=("${extra[@]}" "$url")
+  local config="$WORKDIR/curl-config"
+  { printf 'request = %s\n' "$(curl_config_value "$method")"
+    printf 'header = %s\n' "$(curl_config_value 'Accept: application/json')"
+    [ -n "$proof" ] && printf 'header = %s\n' "$(curl_config_value "DPoP: $proof")"
+    [ -n "$token" ] && printf 'header = %s\n' "$(curl_config_value "Authorization: DPoP $token")"
+    while [ "$#" -gt 0 ]; do
+      if [ "$1" = '-H' ] && [ "$#" -ge 2 ]; then printf 'header = %s\n' "$(curl_config_value "$2")"; shift 2
+      else shift; fi
+    done
+  } > "$config"
   local status
-  if ! status="$("${cmd[@]}")"; then status=000; fi
+  if ! status="$("${CURL[@]}" --config "$config" "$url")"; then status=000; fi
   local header=no
   if has_dpop_header; then header=yes; fi
   local reason="status observado; header=$header"
@@ -222,9 +282,7 @@ if [ "$SMOKE_REGISTER" = "1" ]; then
   EMAIL="smoke-${RUN_ID}@example.com"
   PASSWORD="${SMOKE_PASSWORD:-smoke-$(openssl rand -hex 16)}"
   IDENTIFIER="$EMAIL"
-  REGISTER_BODY="$(jq -cn --arg document "$DOCUMENT" --arg name "DPoP Smoke" \
-    --arg password "$PASSWORD" --arg email "$EMAIL" \
-    '{document:$document,name:$name,password:$password,email:$email}')"
+  REGISTER_BODY="$(json_object "$DOCUMENT" 'DPoP Smoke' "$PASSWORD" "$EMAIL")"
   PROOF_REGISTER="$(make_proof POST "$PUBLIC_ORIGIN/api/auth/register")"
   do_case 1 "registro (lab)" 201 "" POST "$PUBLIC_ORIGIN/api/auth/register" \
     "$REGISTER_BODY" "" "$PROOF_REGISTER"
@@ -234,8 +292,7 @@ else
   PASSWORD="$SMOKE_PASSWORD"
 fi
 
-LOGIN_BODY="$(jq -cn --arg identifier "$IDENTIFIER" --arg password "$PASSWORD" \
-  '{identifier:$identifier,password:$password}')"
+LOGIN_BODY="$(login_json "$IDENTIFIER" "$PASSWORD")"
 PROOF_LOGIN="$(make_proof POST "$PUBLIC_ORIGIN/api/auth/login")"
 do_case 2 "login" 200 "" POST "$PUBLIC_ORIGIN/api/auth/login" \
   "$LOGIN_BODY" "" "$PROOF_LOGIN"

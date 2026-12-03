@@ -12,9 +12,18 @@ const { subtle } = webcrypto;
 const ALGORITHM = { name: 'ECDSA', namedCurve: 'P-256' };
 const KEY_FILE = process.env.DPOP_KEY_FILE ?? '.dpop-key.json';
 
-const [method, literalUrl, accessToken] = process.argv.slice(2);
+const [method, literalUrl, tokenInput] = process.argv.slice(2);
+const accessToken = tokenInput === '--token-stdin'
+  ? (await new Promise((resolve, reject) => {
+      let value = '';
+      process.stdin.setEncoding('utf8');
+      process.stdin.on('data', (chunk) => { value += chunk; });
+      process.stdin.on('end', () => resolve(value.replace(/\r?\n$/, '')));
+      process.stdin.on('error', reject);
+    }))
+  : tokenInput;
 if (!method || !literalUrl) {
-  console.error('uso: node scripts/dpop-proof-raw.mjs <METODO> <HTU_LITERAL> [TOKEN]');
+  console.error('uso: node scripts/dpop-proof-raw.mjs <METODO> <HTU_LITERAL> [--token-stdin]');
   process.exit(1);
 }
 

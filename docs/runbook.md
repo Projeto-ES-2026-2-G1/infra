@@ -307,12 +307,13 @@ do backend `origin/dev`:
 - Backend: `a99be0c2f3353a8070471210c3913aadf7e0bf26`; jar
   `sha256:69c31d39d4b7a915ac7786b8ba43a23f260ffa01dc099efd941e64ef9542c5a9`.
 - Prova: `scripts/dpop-proof.mjs` `sha256:b00e3ed8b0555e7be60936dce051c05816123de5061833a5544bacbc5aef6a57`;
-  helper literal `sha256:60079d5e0e3f52e0862281cd1a6d4f626fcaa472f23a6b52e422503552933278`.
+  helper literal `sha256:7ad637c6cc5547b72582964b0ecf4637d18d735594aad78ac73e540017f6f9d7`.
 - K3s `v1.37.2+k3s1`; Traefik `rancher/mirrored-library-traefik:3.7.15`,
   chart `41.6.101+up41.6.1`; Ingress host `simplimei.lan`, classe `traefik`,
   path `/` Prefix, `tls.secretName simplimei-tls`; Service `backend` ClusterIP.
 - Identidade: nó e pod ambos `sha256:72648d1c6efa6b036ae0a6f97e390a835c38be12eaf12e7db4c5f05829169cf7`.
-- Smoke: **23 gates PASS, 0 FAIL**. Motivos nos logs: `8 htu mismatch`,
+- Smoke (inclui a revisão para manter segredos fora de argv): **23 gates PASS,
+  0 FAIL**. Motivos nos logs: `8 htu mismatch`,
   `2 ath mismatch`, `1 replayed jti` (o oitavo `htu mismatch` é o diagnóstico 20).
   Caso 14 respondeu 404 da aplicação, sem `WWW-Authenticate` e sem
   `404 page not found` do Traefik. Diagnóstico 19 retornou 200 (peer
