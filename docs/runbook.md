@@ -150,7 +150,7 @@ neste smoke.
 
 ### Pré-requisitos
 
-- `curl`, `jq`, `node` >= 18, `openssl`, `k3d` v5.9.0, `kubectl` e Docker.
+- `curl`, `jq`, `node` >= 18, `openssl`, `timeout`, `k3d` v5.9.0, `kubectl` e Docker.
   Instalação do k3d em `~/.local/bin`:
   `curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 K3D_INSTALL_DIR="$HOME/.local/bin" USE_SUDO=false bash`.
 - Checkout limpo do backend em `origin/dev` (o checkout de trabalho pode estar
@@ -160,11 +160,23 @@ neste smoke.
 
 ### Laboratório descartável (k3d)
 
+Defina os caminhos absolutos dos checkouts e execute os blocos deste
+laboratório no mesmo shell: eles reutilizam `BACKEND_REPO`, `INFRA_DIR`,
+`TLS_DIR`, `TLS_HOST`, `NODE_IP` e `PF`. Ajuste os valores antes de começar:
+
+```bash
+BACKEND_REPO=/caminho/para/backend
+INFRA_DIR=/caminho/para/infra
+TLS_DIR=/tmp/opencode/lab-tls
+TLS_HOST=simplimei.lan
+TLS_PROBE_LOG=/tmp/opencode/lab-tls-probe.log
+```
+
 1. Construa a imagem a partir de `origin/dev` e confira o artefato:
 
 ```bash
-git -C <repo-backend> fetch origin dev
-git -C <repo-backend> worktree add /tmp/opencode/backend-73 origin/dev
+git -C "$BACKEND_REPO" fetch origin dev
+git -C "$BACKEND_REPO" worktree add /tmp/opencode/backend-73 origin/dev
 cd /tmp/opencode/backend-73
 git rev-parse HEAD
 ./gradlew bootJar -x test --no-daemon
@@ -174,7 +186,7 @@ unzip -p "$JAR" BOOT-INF/classes/application.yml | grep -A1 forward-headers-stra
 unzip -l "$JAR" | grep -E 'DpopAuthenticationFilter|DpopProofVerifier'
 mkdir -p /tmp/opencode/backend-image-73
 cp "$JAR" /tmp/opencode/backend-image-73/app.jar
-docker build -f <repo-infra>/docker/Dockerfile -t backend-ci-local:73 /tmp/opencode/backend-image-73
+docker build -f "$INFRA_DIR/docker/Dockerfile" -t backend-ci-local:73 /tmp/opencode/backend-image-73
 ```
 
 `forward-headers-strategy` deve ser `native` e as classes DPoP devem aparecer.
@@ -206,20 +218,19 @@ e importe novamente a imagem no cluster recriado.
    (não use cert-manager no lab):
 
 ```bash
-mkdir -p /tmp/opencode/lab-tls && cd /tmp/opencode/lab-tls
-openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout lab-ca.key -out lab-ca.crt -subj '/CN=simplimei-lab-ca'
-openssl req -newkey rsa:2048 -nodes -keyout lab-tls.key -out lab-tls.csr -subj '/CN=simplimei.lan'
-printf 'subjectAltName=DNS:simplimei.lan\nextendedKeyUsage=serverAuth\n' > san.ext
-openssl x509 -req -in lab-tls.csr -CA lab-ca.crt -CAkey lab-ca.key -CAcreateserial -days 2 -out lab-tls.crt -extfile san.ext
-openssl x509 -in lab-tls.crt -noout -ext subjectAltName
+mkdir -p "$TLS_DIR"
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout "$TLS_DIR/lab-ca.key" -out "$TLS_DIR/lab-ca.crt" -subj '/CN=simplimei-lab-ca'
+openssl req -newkey rsa:2048 -nodes -keyout "$TLS_DIR/lab-tls.key" -out "$TLS_DIR/lab-tls.csr" -subj "/CN=$TLS_HOST"
+printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$TLS_HOST" > "$TLS_DIR/san.ext"
+openssl x509 -req -in "$TLS_DIR/lab-tls.csr" -CA "$TLS_DIR/lab-ca.crt" -CAkey "$TLS_DIR/lab-ca.key" -CAserial "$TLS_DIR/lab-ca.srl" -CAcreateserial -days 2 -out "$TLS_DIR/lab-tls.crt" -extfile "$TLS_DIR/san.ext"
+openssl x509 -in "$TLS_DIR/lab-tls.crt" -noout -ext subjectAltName
 kubectl create namespace simplimei --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n simplimei create secret tls simplimei-tls --cert=lab-tls.crt --key=lab-tls.key --dry-run=client -o yaml | kubectl apply -f -
-openssl s_client -connect "$NODE_IP:443" -servername simplimei.lan -CAfile lab-ca.crt </dev/null 2>&1 | grep 'Verify return code: 0 (ok)'
+kubectl -n simplimei create secret tls simplimei-tls --cert="$TLS_DIR/lab-tls.crt" --key="$TLS_DIR/lab-tls.key" --dry-run=client -o yaml | kubectl apply -f -
 ```
 
-4. Crie o Secret do backend (dados efêmeros, somente lab) e aplique o overlay
+4. Crie o Secret do backend (dados efêmeros, somente lab), aplique o overlay
    `lab` (espelha host/TLS/path/classe do prod; imagem/pull policy/Postgres são
-   deltas intencionais):
+   deltas intencionais) e valide o TLS do Ingress depois do deploy:
 
 ```bash
 cat > /tmp/opencode/lab-backend.env <<'EOF'
@@ -230,8 +241,33 @@ POSTGRES_USER=projeto_es
 POSTGRES_PASSWORD=lab-only-password
 EOF
 kubectl -n simplimei create secret generic simplimei-backend --from-env-file=/tmp/opencode/lab-backend.env --dry-run=client -o yaml | kubectl apply -f -
-scripts/deploy.sh lab
+(
+  cd "$INFRA_DIR" || exit 1
+  ./scripts/deploy.sh lab
+)
 kubectl -n simplimei get svc backend -o jsonpath='{.spec.type}{"\n"}'   # ClusterIP
+
+# O Ingress/TLS só é criado pelo deploy; aguarde o Traefik reconciliar.
+tls_ok=0
+for attempt in {1..15}; do
+  if timeout 5 openssl s_client \
+      -connect "$NODE_IP:443" \
+      -servername "$TLS_HOST" \
+      -CAfile "$TLS_DIR/lab-ca.crt" \
+      -verify_hostname "$TLS_HOST" \
+      -verify_return_error \
+      </dev/null >"$TLS_PROBE_LOG" 2>&1; then
+    tls_ok=1
+    break
+  fi
+  sleep 2
+done
+if [ "$tls_ok" -ne 1 ]; then
+  cat "$TLS_PROBE_LOG" >&2
+  printf 'probe TLS falhou após 15 tentativas\n' >&2
+  exit 1
+fi
+printf 'probe TLS: OK\n'
 ```
 
 5. Confirme a identidade da imagem no **containerd**. O K3s 1.37 não traz
@@ -257,17 +293,27 @@ Em produção (#55/#56), instale `crictl` no host/VM e use o mesmo endpoint
 ```bash
 kubectl -n simplimei port-forward svc/backend 18080:8080 >/tmp/opencode/pf.log 2>&1 &
 PF=$!; trap 'kill "$PF" 2>/dev/null || true' EXIT
-SMOKE_ENV=lab BASE_URL=https://simplimei.lan \
-CA_CERT=/tmp/opencode/lab-tls/lab-ca.crt RESOLVE="simplimei.lan:443:$NODE_IP" \
-BACKEND_DIR=/tmp/opencode/backend-73 SMOKE_REGISTER=1 \
-SMOKE_DIRECT_URL=http://127.0.0.1:18080 \
-SMOKE_LOG_CMD='kubectl -n simplimei logs deploy/backend --since=1h' \
-./scripts/dpop-smoke.sh | tee /tmp/opencode/dpop-lab-evidence.txt
+smoke_status=0
+(
+  cd "$INFRA_DIR" || exit 1
+  set -o pipefail
+  SMOKE_ENV=lab BASE_URL="https://$TLS_HOST" \
+  CA_CERT="$TLS_DIR/lab-ca.crt" RESOLVE="$TLS_HOST:443:$NODE_IP" \
+  BACKEND_DIR=/tmp/opencode/backend-73 SMOKE_REGISTER=1 \
+  SMOKE_DIRECT_URL=http://127.0.0.1:18080 \
+  SMOKE_LOG_CMD='kubectl -n simplimei logs deploy/backend --since=1h' \
+  ./scripts/dpop-smoke.sh 2>&1 | tee /tmp/opencode/dpop-lab-evidence.txt
+) || smoke_status=$?
+if [ "$smoke_status" -ne 0 ]; then
+  printf 'smoke ou gravação da evidência falhou\n' >&2
+  exit "$smoke_status"
+fi
 ```
 
-O script não imprime token, prova, senha ou chave. Ele falha (exit != 0) em
-qualquer gate divergente e usa um `jti` novo em cada caso; o replay reutiliza
-de propósito a prova do caso 3.
+O script não imprime token, prova, senha ou chave. O bloco acima usa
+`set -o pipefail` e `2>&1`: o pipeline retorna não-zero se o smoke ou a
+gravação da evidência falhar, e o arquivo inclui as linhas `FAIL`. O script usa
+um `jti` novo em cada caso; o replay reutiliza de propósito a prova do caso 3.
 
 ### Matriz de testes
 
@@ -347,7 +393,7 @@ kubectl -n simplimei logs deploy/backend --since=15m \
   `kubectl -n kube-system get helmchart traefik -o jsonpath='{.spec.chart}'`.
 - Confira o Ingress efetivo: host `simplimei.lan`, classe `traefik`, path `/`
   sem rewrite e `tls.secretName: simplimei-tls`.
-- `curl -sS -o /dev/null -w '%{http_code} ssl_verify_result=%{ssl_verify_result}\n' --cacert <CA> https://simplimei.lan/api/health`
+- `curl -sS -o /dev/null -w '%{http_code} ssl_verify_result=%{ssl_verify_result}\n' --cacert /caminho/para/ca.crt https://simplimei.lan/api/health`
   deve retornar `200 ssl_verify_result=0`.
 
 ### Produção (após #55/#56)
@@ -357,14 +403,25 @@ dedicado (login-only), a root interna e o port-forward `svc/backend` para os
 casos 17-20. Exemplo sanitizado (não versione as credenciais):
 
 ```bash
+INFRA_DIR=/caminho/para/infra
 k3s kubectl -n simplimei port-forward svc/backend 18080:8080 >/tmp/pf.log 2>&1 &
 export SMOKE_USER='<usuario-smoke>'   # leia do cofre/secret; não versione
 export SMOKE_PASS='<senha-do-usuario-smoke>'
-SMOKE_ENV=prod BASE_URL=https://simplimei.lan CA_CERT=simplimei-root-ca.crt \
-BACKEND_DIR=/tmp/opencode/backend-73 SMOKE_IDENTIFIER="$SMOKE_USER" \
-SMOKE_PASSWORD="$SMOKE_PASS" SMOKE_DIRECT_URL=http://127.0.0.1:18080 \
-SMOKE_LOG_CMD='k3s kubectl -n simplimei logs deploy/backend --since=1h' \
-./scripts/dpop-smoke.sh | tee /tmp/opencode/dpop-prod-evidence.txt
+smoke_status=0
+(
+  cd "$INFRA_DIR" || exit 1
+  set -o pipefail
+  SMOKE_ENV=prod BASE_URL=https://simplimei.lan \
+  CA_CERT=/caminho/para/simplimei-root-ca.crt \
+  BACKEND_DIR=/tmp/opencode/backend-73 SMOKE_IDENTIFIER="$SMOKE_USER" \
+  SMOKE_PASSWORD="$SMOKE_PASS" SMOKE_DIRECT_URL=http://127.0.0.1:18080 \
+  SMOKE_LOG_CMD='k3s kubectl -n simplimei logs deploy/backend --since=1h' \
+  ./scripts/dpop-smoke.sh 2>&1 | tee /tmp/opencode/dpop-prod-evidence.txt
+) || smoke_status=$?
+if [ "$smoke_status" -ne 0 ]; then
+  printf 'smoke ou gravação da evidência falhou\n' >&2
+  exit "$smoke_status"
+fi
 ```
 
 `SMOKE_REGISTER` não é usado em produção. #73 permanece aberta até esta
