@@ -68,8 +68,8 @@ BASE_URL="${BASE_URL%/}"
 [[ "$BASE_URL" != *'?'* && "$BASE_URL" != *'#'* ]] || die "BASE_URL deve ser apenas a origem, sem query/fragment"
 PUBLIC_AUTHORITY="${BASE_URL#https://}"
 case "$PUBLIC_AUTHORITY" in */*) die "BASE_URL deve ser apenas a origem (sem path)" ;; esac
-PUBLIC_HOST="${PUBLIC_AUTHORITY%%:*}"
-[ -n "$PUBLIC_HOST" ] || die "não foi possível extrair o host de BASE_URL"
+case "$PUBLIC_AUTHORITY" in *:*) die "BASE_URL deve ser apenas a origem, sem porta explícita" ;; esac
+PUBLIC_HOST="$PUBLIC_AUTHORITY"
 PUBLIC_ORIGIN="https://$PUBLIC_HOST"
 
 if [ "$SMOKE_ENV" = "prod" ] && [ "$SMOKE_REGISTER" = "1" ]; then
