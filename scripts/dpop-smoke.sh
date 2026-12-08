@@ -232,6 +232,15 @@ do_case() {
     record_fail "$id" "$name" "$status" "$expected" "$header" "404 com WWW-Authenticate DPoP"
     return 0
   fi
+  if [ "$expected" = "404" ]; then
+    # O Traefik responde 404 com corpo próprio; a app responde 404 sem esse
+    # corpo. Verificação dentro do do_case para registrar exatamente um
+    # resultado por caso.
+    if grep -Fq '404 page not found' "$WORKDIR/body"; then
+      record_fail "$id" "$name" "$status" "$expected" "$header" "404 do Traefik, nao da app"
+      return 0
+    fi
+  fi
   if [ -n "$expected_reason" ] && [ "$SMOKE_ALLOW_NO_LOG_CHECK" != "1" ]; then
     if ! wait_log_increase "$expected_reason" "$before"; then
       record_fail "$id" "$name" "$status" "$expected" "$header" "log:$expected_reason não observado"
@@ -366,9 +375,6 @@ do_case 13 "trailing slash divergente" 401 "htu mismatch" GET \
 PROOF_SLASH_YES="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me/" "$TOKEN_MAIN")"
 do_case 14 "trailing slash coincidente (404 da app)" 404 "" GET \
   "$PUBLIC_ORIGIN/api/auth/me/" "" "$TOKEN_MAIN" "$PROOF_SLASH_YES"
-if grep -Fq '404 page not found' "$WORKDIR/body"; then
-  record_fail 14 "trailing slash coincidente (404 da app)" 404 404 yes "404 do Traefik, nao da app"
-fi
 
 # 15 — replay da mesma prova do caso 3.
 do_case 15 "replay da mesma prova" 401 "replayed jti" GET \
