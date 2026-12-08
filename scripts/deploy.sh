@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Deploy da aplicação (Kustomize embutido no kubectl). Uso: scripts/deploy.sh [local|prod]
+# Deploy da aplicação (Kustomize embutido no kubectl). Uso: scripts/deploy.sh [local|lab|prod]
 set -euo pipefail
 
 ENV_NAME="${1:-${ENV:-prod}}"
 case "$ENV_NAME" in
-  local|prod) ;;
-  *) printf 'uso: %s [local|prod] (ou ENV=local|prod %s)\n' "$0" "$0" >&2; exit 2 ;;
+  local|lab|prod) ;;
+  *) printf 'uso: %s [local|lab|prod] (ou ENV=local|lab|prod %s)\n' "$0" "$0" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
