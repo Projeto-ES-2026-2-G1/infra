@@ -379,9 +379,22 @@ PROOF_SLASH_YES="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me/" "$TOKEN_MAIN")"
 do_case 14 "trailing slash coincidente (404 da app)" 404 "" GET \
   "$PUBLIC_ORIGIN/api/auth/me/" "" "$TOKEN_MAIN" "$PROOF_SLASH_YES"
 
-# 15 — replay da mesma prova do caso 3.
-do_case 15 "replay da mesma prova" 401 "replayed jti" GET \
-  "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_ME"
+# 15 — replay de prova aceita imediatamente antes (par adjacente: evita que
+# o iat expire a janela max-age + clock-skew entre a emissão e o replay).
+PROOF_REPLAY="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me" "$TOKEN_MAIN")"
+{ printf 'request = %s\n' "$(curl_config_value GET)"
+  printf 'header = %s\n' "$(curl_config_value 'Accept: application/json')"
+  printf 'header = %s\n' "$(curl_config_value "DPoP: $PROOF_REPLAY")"
+  printf 'header = %s\n' "$(curl_config_value "Authorization: DPoP $TOKEN_MAIN")"
+} > "$WORKDIR/curl-config"
+replay_setup_status=000
+if replay_setup_status="$("${CURL[@]}" --config "$WORKDIR/curl-config" "$PUBLIC_ORIGIN/api/auth/me")"; then :; else replay_setup_status=000; fi
+if [ "$replay_setup_status" != "200" ]; then
+  record_fail 15 "replay da mesma prova" "$replay_setup_status" 200 yes "setup do replay nao aceito"
+else
+  do_case 15 "replay da mesma prova" 401 "replayed jti" GET \
+    "$PUBLIC_ORIGIN/api/auth/me" "" "$TOKEN_MAIN" "$PROOF_REPLAY"
+fi
 
 # 16/16b — ath ausente e ath de outro token.
 PROOF_NO_ATH="$(make_proof GET "$PUBLIC_ORIGIN/api/auth/me")"

@@ -313,7 +313,8 @@ fi
 O script não imprime token, prova, senha ou chave. O bloco acima usa
 `set -o pipefail` e `2>&1`: o pipeline retorna não-zero se o smoke ou a
 gravação da evidência falhar, e o arquivo inclui as linhas `FAIL`. O script usa
-um `jti` novo em cada caso; o replay reutiliza de propósito a prova do caso 3.
+um `jti` novo em cada caso; o replay aceita uma prova nova imediatamente antes
+e a reutiliza em seguida (par adjacente, sem depender da prova do caso 3).
 
 ### Matriz de testes
 
