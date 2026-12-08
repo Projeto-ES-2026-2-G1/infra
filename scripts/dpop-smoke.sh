@@ -113,16 +113,18 @@ record_info() {
 
 has_dpop_header() { grep -qi '^www-authenticate:[[:space:]]*DPoP algs="ES256"' "$WORKDIR/headers"; }
 
-log_count() {
+log_count_corr() {
+  # Conta o motivo apenas nas linhas do caso atual (X-Correlation-ID único por
+  # caso, propagado pelo backend para o traceId em todas as linhas de log).
   [ -n "$SMOKE_LOG_CMD" ] || { printf '0'; return; }
-  bash -c "$SMOKE_LOG_CMD" 2>/dev/null | grep -F -c "Request rejected: DPoP proof $1" || true
+  bash -c "$SMOKE_LOG_CMD" 2>/dev/null | grep -F "$1" | grep -F -c "Request rejected: DPoP proof $2" || true
 }
 
-wait_log_increase() {
-  local reason="$1" before="$2" now
+wait_log_corr() {
+  local corr="$1" reason="$2" now
   for _ in 1 2 3 4 5; do
-    now="$(log_count "$reason")"
-    if [ "${now:-0}" -gt "${before:-0}" ]; then return 0; fi
+    now="$(log_count_corr "$corr" "$reason")"
+    if [ "${now:-0}" -gt 0 ]; then return 0; fi
     sleep 1
   done
   return 1
@@ -199,9 +201,13 @@ do_case() {
   local method="$5" url="$6" data="$7" token="$8" proof="$9"
   shift 9
   local -a extra=("$@")
+  # Identificador único por caso: o backend propaga X-Correlation-ID para o
+  # traceId em todas as linhas de log, isolando o motivo de cada 401.
+  local corr="smoke-${id}-$$-$(date +%s)-$RANDOM"
   local config="$WORKDIR/curl-config"
   { printf 'request = %s\n' "$(curl_config_value "$method")"
     printf 'header = %s\n' "$(curl_config_value 'Accept: application/json')"
+    printf 'header = %s\n' "$(curl_config_value "X-Correlation-ID: $corr")"
     [ -n "$data" ] && { printf 'header = %s\n' "$(curl_config_value 'Content-Type: application/json')"; printf 'data = %s\n' "$(curl_config_value "$data")"; }
     [ -n "$proof" ] && printf 'header = %s\n' "$(curl_config_value "DPoP: $proof")"
     [ -n "$token" ] && printf 'header = %s\n' "$(curl_config_value "Authorization: DPoP $token")"
@@ -210,9 +216,6 @@ do_case() {
       else shift; fi
     done
   } > "$config"
-
-  local before=0
-  if [ -n "$expected_reason" ]; then before="$(log_count "$expected_reason")"; fi
 
   local status
   if ! status="$("${CURL[@]}" --config "$config" "$url")"; then status=000; fi
@@ -242,7 +245,7 @@ do_case() {
     fi
   fi
   if [ -n "$expected_reason" ] && [ "$SMOKE_ALLOW_NO_LOG_CHECK" != "1" ]; then
-    if ! wait_log_increase "$expected_reason" "$before"; then
+    if ! wait_log_corr "$corr" "$expected_reason"; then
       record_fail "$id" "$name" "$status" "$expected" "$header" "log:$expected_reason não observado"
       return 0
     fi
