@@ -63,6 +63,7 @@ need curl
 need jq
 need sha256sum
 if [ "$NODE_BIN" = "node" ]; then need node; fi
+if [ "$SMOKE_REGISTER" = "1" ]; then need openssl; need od; fi
 
 BASE_URL="${BASE_URL%/}"
 [[ "$BASE_URL" != *'?'* && "$BASE_URL" != *'#'* ]] || die "BASE_URL deve ser apenas a origem, sem query/fragment"
