@@ -28,7 +28,7 @@ _(cluster K3s na VM)_
 4. `scripts/deploy.sh prod` — valida o overlay, aplica e aguarda o rollout do postgres e do backend.
 5. Verificação: `k3s kubectl -n simplimei get pods,svc,ingress`.
 
-> Perfil Spring: somente o overlay `prod` define `SPRING_PROFILES_ACTIVE=prod` no container `backend` (patch strategic-merge em `k8s/overlays/prod/kustomization.yaml`, não vem do Secret). O overlay `local` mantém o default `dev`. Conferir sem exibir outros valores: `kubectl kustomize k8s/overlays/prod | grep -A1 'name: SPRING_PROFILES_ACTIVE'` deve mostrar `value: prod`.
+> Perfil Spring: somente o overlay `prod` define `SPRING_PROFILES_ACTIVE=prod` no container `backend` (patch strategic-merge em `k8s/overlays/prod/kustomization.yaml`, não vem do Secret). Os overlays `local` e `lab` mantêm o default `dev`. Efeito: em prod o backend emite logs em JSON (perfil `prod` do logback). Conferir sem exibir outros valores: `k3s kubectl kustomize k8s/overlays/prod | grep -A1 'name: SPRING_PROFILES_ACTIVE'` deve mostrar `value: prod`.
 
 ## Banco de dados
 
