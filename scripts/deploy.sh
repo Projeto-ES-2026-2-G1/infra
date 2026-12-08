@@ -29,6 +29,13 @@ fi
 printf '[deploy] validando overlay %s\n' "$ENV_NAME"
 $KUBECTL kustomize "$OVERLAY" >/dev/null
 
+# prod declara o perfil Spring no overlay (issue #74): um patch sem alvo
+# correspondente é ignorado em silêncio pelo kustomize, então valide o render.
+if [ "$ENV_NAME" = "prod" ] && ! $KUBECTL kustomize "$OVERLAY" | grep -A1 'name: SPRING_PROFILES_ACTIVE' | grep -q 'value: prod'; then
+  printf 'erro: overlay prod sem SPRING_PROFILES_ACTIVE=prod no container backend\n' >&2
+  exit 1
+fi
+
 if ! $KUBECTL get namespace simplimei >/dev/null 2>&1; then
   printf 'erro: namespace "simplimei" não existe. Crie com:\n  %s create namespace simplimei\n' "$KUBECTL" >&2
   exit 1
