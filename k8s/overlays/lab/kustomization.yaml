@@ -9,11 +9,17 @@ namespace: simplimei
 # `simplimei-tls` em vez do cert-manager/CA interna.
 resources:
   - ../local
-# Tag fixa do build local desta validação (não usar :latest mutável).
-images:
-  - name: backend-ci-local
-    newTag: "73"
+# Imagem pinada do build local desta validação (não usar :latest mutável).
+# Patch explícito em vez do transformer `images`: não depende do newName do
+# overlay local e continua valendo mesmo se ele mudar.
 patches:
+  - target:
+      kind: Deployment
+      name: backend
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/image
+        value: backend-ci-local:73
   - target:
       kind: Ingress
       name: backend
