@@ -162,7 +162,7 @@ Este procedimento é **forward-only**: execute os gates na ordem e não pule nen
   ```bash
   export PRE_V10_TOKEN='<token-em-memoria>'
   curl -sS -o /dev/null -w '%{http_code}\n' --cacert <root-ca> \
-    -H "Authorization: Bearer $PRE_V10_TOKEN" https://simplimei.lan/api/<rota-protegida>   # 401
+    -H "Authorization: Bearer $PRE_V10_TOKEN" https://<HOST>/api/<rota-protegida>   # 401
   ```
 
   Em seguida, rode §DPoP (I21) → §Produção (após #55/#56) com `SMOKE_ENV=prod` (login-only) e exija `ssl_verify_result=0` e login/rota protegida passando. **Não** valide `SELECT count(*) FROM access_tokens = 0`: o primeiro login novo já repovoa a tabela; a prova do logout global é o token pré-V10 rejeitado. Sem tokens, provas ou senhas na evidência.
