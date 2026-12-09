@@ -30,6 +30,159 @@ _(cluster K3s na VM)_
 
 > Perfil Spring: somente o overlay `prod` define `SPRING_PROFILES_ACTIVE=prod` no container `backend` (patch strategic-merge em `k8s/overlays/prod/kustomization.yaml`, não vem do Secret). Os overlays `local` e `lab` mantêm o default `dev`. Efeito: em prod o backend emite logs em JSON (perfil `prod` do logback). Conferir sem exibir outros valores: `k3s kubectl kustomize k8s/overlays/prod | grep -A1 'name: SPRING_PROFILES_ACTIVE'` deve mostrar `value: prod`.
 
+## Rollout forward-only DPoP (V9/V10)
+
+Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **digest imutável**. As migrações `V9__create_devices_and_dpop_proof_jtis.sql` e `V10__bind_access_tokens_to_devices.sql` vêm do backend em `origin/dev`; a V10 apaga todos os tokens existentes (`DELETE FROM access_tokens`) — o logout global é esperado — e torna `access_tokens.device_id` obrigatório.
+
+Este procedimento é **forward-only**: execute os gates na ordem e não pule nenhum. Procedimentos existentes são referenciados, não repetidos: TLS em §TLS / HTTPS, smoke DPoP em §DPoP (I21) (produção em §Produção (após #55/#56)) e backup/restore em §Backup / Restore. O aceite em VM depende de #55 (bootstrap) e é acompanhado em #56; o smoke que fecha #73 é o de §DPoP (I21) → §Produção (após #55/#56).
+
+### Gates obrigatórios (em ordem)
+
+- [ ] **(a) Registrar a identidade do artefato.** Registre na issue de acompanhamento (#56) o commit da infra, o commit-fonte do backend, o `EXPECTED_IMAGE` obtido **de forma independente** do overlay (registry/CI) e o último `LAST_KNOWN_GOOD`. O artefato é construído e publicado pelo CI do backend a partir de `BACKEND_COMMIT`; promova o digest publicado, nunca uma tag mutável.
+
+  ```bash
+  INFRA_COMMIT="$(git rev-parse HEAD)"                 # repo infra (não o worktree de docs)
+  BACKEND_COMMIT="$(git -C <backend> rev-parse origin/dev)"
+  LAST_KNOWN_GOOD="$(k3s kubectl -n simplimei get deploy backend \
+    -o jsonpath='{.spec.template.spec.containers[?(@.name=="backend")].image}')"
+  # Obtenha o digest revisado no registry/CI — não copie do kustomization.yaml:
+  docker buildx imagetools inspect ghcr.io/projeto-es-2026-2-g1/backend:<TAG-REVISADA> \
+    --format '{{json .Manifest.Digest}}'
+  EXPECTED_IMAGE="ghcr.io/projeto-es-2026-2-g1/backend@sha256:<DIGEST-REVISADO>"
+  ```
+
+  Neste PR de docs o pin do overlay permanece o `LAST_KNOWN_GOOD` (ainda não há artefato DPoP revisado); a troca do pin para `EXPECTED_IMAGE` faz parte do commit de promoção revisado, não deste PR.
+
+- [ ] **(b) Ensaiar em ambiente não produtivo com o mesmo digest.** Ensaio **obrigatório** com o artefato exato (`EXPECTED_IMAGE`) e tokens realistas (usuário dedicado, login DPoP de verdade — não simule nem contorne autenticação). Rode a matriz de §DPoP (I21) até `0 FAIL` e guarde a evidência sanitizada. Ensaio com rebuild local (digest diferente) não conta.
+
+  ```bash
+  docker pull ghcr.io/projeto-es-2026-2-g1/backend@sha256:<DIGEST-REVISADO>
+  # importe/rode exatamente esse artefato no cluster descartável de §DPoP (I21)
+  ```
+
+- [ ] **(c) Compatibilidade de clientes e comunicação da janela de logout.** A V10 invalida **todos** os tokens (logout global). Avise a janela com antecedência e confirme que os clientes usam DPoP e voltam a autenticar após o deploy. Registre a comunicação em #56.
+
+- [ ] **(d) Go/no-go de TLS, DPoP e relógio (NTP).** Aborte o rollout antes de (e) se qualquer um falhar.
+
+  ```bash
+  # TLS — mesmo critério de §TLS / HTTPS, passo 6:
+  # Verify return code 0 (ok), tls_verify=0, -checkend 604800 == 0
+  timedatectl show --property=NTPSynchronized --value     # yes
+  timedatectl timesync-status --property=Offset --value   # |offset| pequeno; documente o valor
+  k3s kubectl -n simplimei exec deploy/backend -- date -u # compare com `date -u` do host
+  ```
+
+  DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou.
+
+- [ ] **(e) Escalar o backend para 0 e confirmar que não há writers.** Espere a terminação e zero sessões de aplicação antes do backup final.
+
+  ```bash
+  k3s kubectl -n simplimei scale deploy/backend --replicas=0
+  k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s
+  k3s kubectl -n simplimei get pods -l app=backend        # deve listar nenhum pod
+  PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
+    "SELECT count(*) FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid();"
+  ```
+
+- [ ] **(f) Backup final com prefixo preservado, sha256 off-host e restore isolado cronometrado.** Use um prefixo dedicado (não entra na rotação dos backups agendados `backup-projeto_es-*`) e confirme o mesmo sha256 no host e no destino off-host.
+
+  ```bash
+  sudo BACKUP_PREFIX=pre-dpop-v10 BACKUP_DIR=/var/backups/simplimei-postgres \
+    BACKUP_REMOTE=<user@host:/caminho/backups> scripts/backup-postgres.sh
+  DUMP="$(ls -1t /var/backups/simplimei-postgres/pre-dpop-v10-*.sql | head -n1)"
+  sha256sum "$DUMP" | tee "$DUMP.sha256"
+  ssh <off-host> sha256sum "<caminho-remoto>/$(basename "$DUMP")"   # mesmo sha256 do host
+  ```
+
+  Faça um **restore real cronometrado** do dump em um banco isolado (sem tráfego) e registre a duração (`time psql ...`). `pg_restore --list` não se aplica a um dump SQL puro; quando usado, é apenas suplementar — não substitui o restore isolado. Procedimento geral: §Backup / Restore.
+
+- [ ] **(g) Gate de render antes de aplicar.** Confirme exatamente **1** ocorrência da imagem de backend no render e que ela é `EXPECTED_IMAGE`.
+
+  ```bash
+  RENDER="$(k3s kubectl kustomize k8s/overlays/prod)"
+  BACKEND_IMAGE_LINES="$(printf '%s\n' "$RENDER" | grep -F 'ghcr.io/projeto-es-2026-2-g1/backend')"
+  [ "$(printf '%s\n' "$BACKEND_IMAGE_LINES" | grep -c .)" -eq 1 ] || { echo 'imagem de backend ausente ou duplicada no render' >&2; exit 1; }
+  printf '%s\n' "$BACKEND_IMAGE_LINES" | grep -qF "image: $EXPECTED_IMAGE" || { echo 'render não aponta para EXPECTED_IMAGE' >&2; exit 1; }
+  ```
+
+  Se `EXPECTED_IMAGE` divergir do pin, atualize o overlay no commit de promoção revisado e repita (a)-(g). Não aplique com o pin antigo.
+
+- [ ] **(h) Aplicar uma única vez com `scripts/deploy.sh prod`.** Não reexecute e **não** rode `kubectl rollout undo` se der timeout/erro: a V10 pode já ter sido aplicada e o undo é inválido. Inspecione o Flyway em (j) e siga §Política de falha (forward-only).
+
+  ```bash
+  scripts/deploy.sh prod
+  ```
+
+- [ ] **(i) Verificar a imagem em execução após o rollout.** Deployment, pod pronto e status precisam bater com o esperado.
+
+  ```bash
+  DEPLOY_IMAGE="$(k3s kubectl -n simplimei get deploy backend -o jsonpath='{.spec.template.spec.containers[?(@.name=="backend")].image}')"
+  [ "$DEPLOY_IMAGE" = "$EXPECTED_IMAGE" ] || { echo "Deployment image=$DEPLOY_IMAGE != $EXPECTED_IMAGE" >&2; exit 1; }
+  POD_IMAGE_ID="$(k3s kubectl -n simplimei get pods -l app=backend --field-selector=status.phase=Running \
+    -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready}{" "}{.status.containerStatuses[0].imageID}{"\n"}{end}' \
+    | awk '$1=="true" {print $2; exit}')"
+  case "$POD_IMAGE_ID" in
+    *"${EXPECTED_IMAGE##*@}") ;;   # imageID do pod termina no digest esperado
+    *) echo "imageID do pod não confere: $POD_IMAGE_ID" >&2; exit 1 ;;
+  esac
+  k3s kubectl -n simplimei get deploy backend \
+    -o jsonpath='generation={.metadata.generation} observed={.status.observedGeneration} updated={.status.updatedReplicas} available={.status.availableReplicas} desired={.spec.replicas}{"\n"}'
+  ```
+
+  Exija `generation == observedGeneration`, `updatedReplicas == desired` e `availableReplicas == desired`. A identidade é o `imageID` do runtime CRI, não o digest do Docker config; para inspeção no nó, use o método de §DPoP (I21), passo 5.
+
+- [ ] **(j) Verificar Flyway (V9+V10) e o schema.** Exija V9 e V10 com `success=true`, na ordem, com os mesmos checksums do ensaio (b) e **zero** falhas.
+
+  ```bash
+  PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
+    "SELECT installed_rank, version, success, checksum FROM flyway_schema_history WHERE version IN ('9','10') ORDER BY installed_rank;"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
+    "SELECT count(*) FROM flyway_schema_history WHERE success = false;"
+  ```
+
+  Schema (nomes exatos das migrations V9/V10 do backend `origin/dev`):
+
+  ```bash
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
+    "SELECT column_name, is_nullable, data_type FROM information_schema.columns WHERE table_name='access_tokens' AND column_name='device_id';"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='access_tokens'::regclass AND contype='f';"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
+    "SELECT conname FROM pg_constraint WHERE conrelid IN ('devices'::regclass,'dpop_proof_jtis'::regclass) ORDER BY conname;"
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
+    "SELECT indexname FROM pg_indexes WHERE tablename IN ('devices','dpop_proof_jtis','access_tokens') ORDER BY indexname;"
+  ```
+
+  Esperado: `access_tokens.device_id` com `is_nullable=NO`, `data_type=uuid` e FK `REFERENCES devices(id) ON DELETE CASCADE`; constraints `devices_pkey`, `devices_jkt_length`, `devices_user_jkt_unique`, `dpop_proof_jtis_pkey`; índices `devices_last_seen_at_idx`, `dpop_proof_jtis_expires_at_idx`, `idx_access_tokens_device_id`. Divergência de nome/constraint = schema fora do esperado: pare e siga §Política de falha (forward-only).
+
+- [ ] **(k) Canário pré-V10 rejeitado + novo login DPoP funcionando.** Guarde um token emitido **antes** da V10 apenas em memória (nunca no Git/log) e confirme que ele é rejeitado depois do rollout.
+
+  ```bash
+  export PRE_V10_TOKEN='<token-em-memoria>'
+  curl -sS -o /dev/null -w '%{http_code}\n' --cacert <root-ca> \
+    -H "Authorization: Bearer $PRE_V10_TOKEN" https://simplimei.lan/api/<rota-protegida>   # 401
+  ```
+
+  Em seguida, rode §DPoP (I21) → §Produção (após #55/#56) com `SMOKE_ENV=prod` (login-only) e exija `ssl_verify_result=0` e login/rota protegida passando. **Não** valide `SELECT count(*) FROM access_tokens = 0`: o primeiro login novo já repovoa a tabela; a prova do logout global é o token pré-V10 rejeitado. Sem tokens, provas ou senhas na evidência.
+
+- [ ] **(l) Aplicar a política de falha (forward-only).** Ver §Política de falha (forward-only).
+
+### Política de falha (forward-only)
+
+> **Somente para frente (forward-only).** Depois que a V10 é aplicada, esta release não tem rollback. Reverter apenas a imagem do backend — tag/digest anterior ou `kubectl rollout undo` — é proibido: o código anterior não consegue inserir `access_tokens.device_id` (NOT NULL) e o login quebra. A única recuperação suportada é corrigir para frente com um novo deploy. Restaurar o backup é **recuperação de desastre**, não rollback: descarta todos os dados posteriores ao backup e não desfaz a migração de forma suportada; use somente quando não houver correção para frente viável e com a perda de dados explicitamente aceita.
+
+| Estado observado | Ação permitida |
+|---|---|
+| V10 ainda não aplicada (inclui V9 aplicada) | Pode voltar a `LAST_KNOWN_GOOD`; ver §Incidentes. |
+| `deploy.sh prod` com timeout/erro, estado da V10 incerto | Não reexecutar, não `rollout undo`; inspecionar `flyway_schema_history` (gate j) e classificar nas linhas abaixo. |
+| V9/V10 `success=true` (banco na V10) | Forward-only: novo deploy com correção (novo digest e/ou migração futura). |
+| Migração falhou / estado inconsistente | Corrigir a causa e seguir para frente; não editar `flyway_schema_history` nem aplicar DDL manual sem revisão. |
+| Sem correção para frente viável | Restore completo do dump `pre-dpop-v10-*` (§Backup / Restore), em janela de manutenção, aceitando a perda dos dados posteriores ao backup. |
+
+Backup é recuperação de desastre, não rollback: o restore também reverte os dados, não só o schema. Registre todos os gates e evidências sanitizadas em #56; feche #73 somente após o smoke de produção.
+
 ## Banco de dados
 
 Postgres in-cluster: StatefulSet `postgres:16` (1 réplica, PVC 5Gi, `PGDATA` em subpath) + Service headless `postgres:5432`, no namespace `simplimei`. Local usa `emptyDir` (dados efêmeros por design — perdem-se ao recriar o pod; dados persistentes só em `prod`).
@@ -658,5 +811,5 @@ _(procedimento de restart testado em K3s `v1.37.2+k3s1` efêmero: `rollout resta
 
 ### Incidentes
 
-- Backend fora do ar: pods → logs → `rollout restart`; se persistir, volte a imagem anterior com `k3s kubectl -n simplimei rollout undo deployment/backend`.
+- Backend fora do ar: pods → logs → `rollout restart`; se persistir, volte à imagem anterior com `k3s kubectl -n simplimei rollout undo deployment/backend` **somente antes da V10** (ver §Rollout forward-only DPoP (V9/V10)). Com a V10 aplicada, undo de imagem é inválido — siga a política forward-only da mesma seção.
 - Postgres: rotação de credenciais (§Banco de dados) e dump/restore (§Backup / Restore).
