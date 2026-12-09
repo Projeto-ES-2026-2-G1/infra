@@ -36,7 +36,7 @@ Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **dig
 
 Este procedimento é **forward-only**: execute os gates na ordem e não pule nenhum. Procedimentos existentes são referenciados, não repetidos: TLS em §TLS / HTTPS, smoke DPoP em §DPoP (I21) (produção em §Produção (após #55/#56)) e backup/restore em §Backup / Restore. O aceite em VM depende de #55 (bootstrap) e é acompanhado em #56; o smoke que fecha #73 é o de §DPoP (I21) → §Produção (após #55/#56).
 
-Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKEND_COMMIT`, `EXPECTED_IMAGE`, `PGUSER`, `DUMP`, `PRE_V10_TOKEN` e `DPOP_KEY_FILE`. Cada bloco dependente de variável começa com `: "${VAR:?mensagem}"` para falhar cedo se um gate anterior não tiver rodado. Os placeholders `<...>` devem ser substituídos antes de executar.
+Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKEND_COMMIT`, `EXPECTED_IMAGE`, `PGUSER`, `DUMP`, `PRE_V10_TOKEN`, `DPOP_KEY_FILE`, `CANARY_KEY_DIR`, `CANARY_JKT` e a função `canary_jkt`. Cada bloco dependente de variável começa com `: "${VAR:?mensagem}"` para falhar cedo se um gate anterior não tiver rodado. Os placeholders `<...>` devem ser substituídos antes de executar. Qualquer `exit` nestes blocos encerra o shell interativo e dispara o `trap` EXIT da chave canária (se (d2) já rodou); nesse caso recomece de (a) e, se já passou de (e), escale o backend de volta antes de recapturar o token em (d2).
 
 ### Gates obrigatórios (em ordem)
 
@@ -59,7 +59,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   EXPECTED_IMAGE="ghcr.io/projeto-es-2026-2-g1/backend@sha256:<DIGEST-REVISADO>"
   ```
 
-  `--format '{{.Manifest.Digest}}'` imprime `sha256:...` sem aspas JSON, pronto para compor o `EXPECTED_IMAGE`. `TAG_REVISION` é o short-SHA puro de 7 caracteres de `BACKEND_COMMIT`, publicado pelo CI do backend; o CI da infra usa `dev-<infra-sha>` no mesmo caminho. Registre `BACKEND_COMMIT`, o tag e o digest usados; o tag móvel `dev` (escrito pelos dois pipelines) nunca serve para promoção.
+  `--format '{{.Manifest.Digest}}'` imprime `sha256:...` sem aspas JSON, pronto para compor o `EXPECTED_IMAGE`. `TAG_REVISION` é o short-SHA puro de 7 caracteres de `BACKEND_COMMIT`, publicado pelo CI do backend; o CI da infra usa `dev-<infra-sha>` no mesmo caminho. Registre `BACKEND_COMMIT`, o tag e o digest usados; o tag móvel `dev` (escrito pelos dois pipelines) nunca serve para promoção. A imagem publicada pelo CI do backend é single-arch/alpine (diferente da evidência anterior em ubuntu), então o formato do `imageID` precisa ser registrado no ensaio (b) para conferência em (i).
 
   Neste PR de docs o pin do overlay permanece o `LAST_KNOWN_GOOD` (ainda não há artefato DPoP revisado); a troca do pin para `EXPECTED_IMAGE` faz parte do commit de promoção revisado, não deste PR.
 
@@ -150,11 +150,14 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   ```bash
   : "${DUMP:?o comando de backup acima (mesmo gate) não definiu DUMP — rode-o antes do restore}"
   : "${PGUSER:?defina no gate (e)}"
-  DUMP_BYTES="$(stat -c '%s' "$DUMP")"
-  AVAIL_BYTES="$(k3s kubectl -n simplimei exec statefulset/postgres -- df -PB1 /var/lib/postgresql/data | awk 'NR==2{print $4}')"
-  [ -n "$AVAIL_BYTES" ] && [ "$AVAIL_BYTES" -gt "$DUMP_BYTES" ] \
-    || { echo "espaço livre no PVC insuficiente: dump=$DUMP_BYTES bytes, livre=$AVAIL_BYTES bytes" >&2; exit 1; }
+  # Limpeza de sobras de ensaios anteriores ANTES de medir o espaço livre.
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'DROP DATABASE IF EXISTS dpop_restore_check WITH (FORCE);'
+  DUMP_BYTES="$(stat -c '%s' "$DUMP")"
+  # Dump SQL puro expande ao restaurar: estimativa de 1–3× o tamanho no disco, reserve 3×.
+  NEED_BYTES=$((3 * DUMP_BYTES))
+  AVAIL_BYTES="$(k3s kubectl -n simplimei exec statefulset/postgres -- df -PB1 /var/lib/postgresql/data | awk 'NR==2{print $4}')"
+  [ -n "$AVAIL_BYTES" ] && [ "$AVAIL_BYTES" -gt "$NEED_BYTES" ] \
+    || { echo "espaço livre no PVC insuficiente: dump=$DUMP_BYTES bytes, necessário~$NEED_BYTES (3x), livre=$AVAIL_BYTES bytes" >&2; exit 1; }
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'CREATE DATABASE dpop_restore_check;'
   restore_rc=0
   time {
@@ -245,7 +248,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   ```bash
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%');"
+    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';"
   ```
 
   Schema (nomes exatos das migrations V9/V10/V11 do backend `origin/dev`):
@@ -311,7 +314,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   O motivo esperado vem de `AccessTokenService.authenticate` → `InvalidAccessTokenException` (a V10 apaga os tokens, então o hash não existe e o lookup falha; a prova só precisa ser válida — `htu`/`htm`/`iat`/`ath` — para chegar ao lookup). A linha de log precisa conter o `X-Correlation-ID` **e** `Request rejected: invalid access token`; qualquer linha do mesmo ID com `Request rejected: DPoP proof` invalida o gate (a prova foi rejeitada, não o token).
 
-  Em seguida, rode §DPoP (I21) → §Produção (após #55/#56) com `SMOKE_ENV=prod` (login-only) e exija `ssl_verify_result=0` e login/rota protegida passando. **Não** valide `SELECT count(*) FROM access_tokens = 0`: o primeiro login novo já repovoa a tabela; a prova do logout global é o token pré-V10 rejeitado. Sem tokens, provas ou senhas na evidência.
+  Em seguida, rode §DPoP (I21) → §Produção (após #55/#56) com `SMOKE_ENV=prod` (login-only) e exija `ssl_verify_result=0` e login/rota protegida passando. A prova primária do logout global é o token pré-V10 rejeitado. **Fallback de evidência:** se a linha de log de (k) se perder (janela `--since`/rotação de pod) e (k) tiver rodado uma única vez, **antes de qualquer novo login** `SELECT count(*) FROM access_tokens = 0` ainda é evidência válida do logout global — a proibição só vale **após** o primeiro login novo repovoar a tabela; a linha da V10 em (j) mais as linhas `Request rejected: invalid access token` do canário são evidência de suporte. Como token e chave são de uso único, prefira adiar a limpeza (`rm -rf`/`unset` no fim do bloco (k)) até o rollout ser aceito, se precisar conservar a evidência. Sem tokens, provas ou senhas na evidência.
 
 - [ ] **(l) Aplicar a política de falha (forward-only).** Ver §Política de falha (forward-only).
 
