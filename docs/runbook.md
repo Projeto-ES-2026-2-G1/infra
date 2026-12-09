@@ -45,18 +45,21 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   ```bash
   INFRA_COMMIT="$(git rev-parse HEAD)"                 # repo infra (não o worktree de docs)
   BACKEND_COMMIT="$(git -C '<backend>' rev-parse origin/dev)"
-  BACKEND_SHORT="$(git -C '<backend>' rev-parse --short "$BACKEND_COMMIT")"
+  BACKEND_SHORT="$(git -C '<backend>' rev-parse --short=7 "$BACKEND_COMMIT")"
   LAST_KNOWN_GOOD="$(k3s kubectl -n simplimei get deploy backend \
     -o jsonpath='{.spec.template.spec.containers[?(@.name=="backend")].image}')"
-  # Tag commit-sufixado publicado pelo CI. O README registra `dev`/`dev-<sha>`
-  # (prefix=<branch>- sobre o sha do build); ajuste se o build não for deste commit.
-  TAG_REVISION="dev-$BACKEND_SHORT"
+  # Publicador do tag commit-sufixado: o CI do BACKEND
+  # (backend/.github/workflows/push-ghcr.yaml:57-65) publica `dev` e o short-SHA
+  # puro (7 chars) em ghcr.io/projeto-es-2026-2-g1/backend. O CI da INFRA publica
+  # `dev-<infra-sha>` no mesmo caminho e ambos escrevem `dev` mutável — NUNCA
+  # promova `dev`.
+  TAG_REVISION="$BACKEND_SHORT"
   docker buildx imagetools inspect "ghcr.io/projeto-es-2026-2-g1/backend:$TAG_REVISION" \
     --format '{{.Manifest.Digest}}'
   EXPECTED_IMAGE="ghcr.io/projeto-es-2026-2-g1/backend@sha256:<DIGEST-REVISADO>"
   ```
 
-  `--format '{{.Manifest.Digest}}'` imprime `sha256:...` sem aspas JSON, pronto para compor o `EXPECTED_IMAGE`. O sufixo `dev-<sha>` é o do build publicado pelo CI (o `docker/metadata-action` usa `prefix=<branch>-` sobre o sha do build); se o build foi disparado por outro commit, inspecione o tag exato do registry e registre o tag e o `BACKEND_COMMIT` de origem.
+  `--format '{{.Manifest.Digest}}'` imprime `sha256:...` sem aspas JSON, pronto para compor o `EXPECTED_IMAGE`. `TAG_REVISION` é o short-SHA puro de 7 caracteres de `BACKEND_COMMIT`, publicado pelo CI do backend; o CI da infra usa `dev-<infra-sha>` no mesmo caminho. Registre `BACKEND_COMMIT`, o tag e o digest usados; o tag móvel `dev` (escrito pelos dois pipelines) nunca serve para promoção.
 
   Neste PR de docs o pin do overlay permanece o `LAST_KNOWN_GOOD` (ainda não há artefato DPoP revisado); a troca do pin para `EXPECTED_IMAGE` faz parte do commit de promoção revisado, não deste PR.
 
@@ -67,7 +70,8 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   docker pull "$EXPECTED_IMAGE"
   # O overlay lab usa imagePullPolicy: Never: retague o digest exato e importe no k3d
   # (equivalente ao §DPoP (I21), passo 2).
-  docker tag "$EXPECTED_IMAGE" backend-ci-local:73
+  docker tag "$EXPECTED_IMAGE" backend-ci-local:73 \
+    || { echo "docker tag por digest não suportado neste Docker; atualize o Docker ou faça pull+tag por ID" >&2; exit 1; }
   k3d image import backend-ci-local:73 -c dpop-lab
   ```
 
@@ -95,23 +99,28 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou.
 
-- [ ] **(d2) Capturar o token canário do usuário dedicado, antes do scale-to-0.** Faça o login DPoP real do usuário de smoke e guarde o token **somente em memória** e a chave privada apenas em arquivo temporário `0600` fora do Git. Este token será rejeitado pela V10 em (k).
+- [ ] **(d2) Capturar o token canário do usuário dedicado, antes do scale-to-0.** Faça o login DPoP real do usuário de smoke e guarde o token **somente em memória** e a chave privada apenas em arquivo temporário `0600` fora do Git. Este token será rejeitado pela V10 em (k). O canário reusa o helper de prova do smoke (`scripts/dpop-proof-raw.mjs`, §DPoP (I21)) apenas no caminho ensaiado em (b); não substitui a matriz de smoke.
 
   ```bash
   : "${SMOKE_USER:?defina com o identificador do usuário dedicado (cofre)}"
   : "${SMOKE_PASS:?defina com a senha do usuário dedicado (cofre)}"
-  export DPOP_KEY_FILE="$(mktemp -d)/canary-key.json"   # chave efêmera, fora do Git
+  CANARY_KEY_DIR="$(mktemp -d)"
+  export DPOP_KEY_FILE="$CANARY_KEY_DIR/canary-key.json"   # chave efêmera, fora do Git
+  trap '[ -n "${CANARY_KEY_DIR:-}" ] && rm -rf "$CANARY_KEY_DIR"' EXIT
+  canary_jkt() {
+    node -e 'const fs=require("fs"),c=require("crypto");const j=JSON.parse(fs.readFileSync(process.env.DPOP_KEY_FILE,"utf8"));process.stdout.write(c.createHash("sha256").update(JSON.stringify({crv:j.crv,kty:j.kty,x:j.x,y:j.y})).digest("base64url"))'
+  }
   PROOF_LOGIN="$(node scripts/dpop-proof-raw.mjs POST "https://<HOST>/api/auth/login")"
-  PRE_V10_TOKEN="$(curl -sS --cacert '<root-ca>' \
+  CANARY_JKT="$(canary_jkt)"   # jkt (RFC 7638) da chave, conferido em (k)
+  LOGIN_JSON="$(jq -n --arg id "$SMOKE_USER" --arg pw "$SMOKE_PASS" '{identifier:$id, password:$pw}')"
+  PRE_V10_TOKEN="$(printf '%s' "$LOGIN_JSON" | curl -sS --cacert '<root-ca>' \
     -H "DPoP: $PROOF_LOGIN" -H 'Content-Type: application/json' \
-    --data @- "https://<HOST>/api/auth/login" <<EOF | jq -er '.token'
-{"identifier":"$SMOKE_USER","password":"$SMOKE_PASS"}
-EOF
-)"
+    --data @- "https://<HOST>/api/auth/login" | jq -er '.token')"
+  unset LOGIN_JSON
   [ -n "$PRE_V10_TOKEN" ] || { echo 'login canário não retornou token' >&2; exit 1; }
   ```
 
-  O token é opaco e fica só na variável `PRE_V10_TOKEN`; a senha vai ao `curl` por stdin (não por argv). **Caveat de idle-timeout:** `access-token.idle-timeout` é `PT30M` (`application.yml`). Se o intervalo entre a captura e (k) puder passar de 30 min **e** (j) não confirmar a V10 aplicada, um token expirado também daria "invalid access token" (falso positivo) — recapture via novo login antes do deploy nesse caso.
+  O token é opaco e fica só na variável `PRE_V10_TOKEN`; a senha vai ao `curl` por stdin (não por argv); a chave fica em `$CANARY_KEY_DIR` (`0600`) e é removida em (k) (ou pelo `trap` se o shell sair). **Caveat de idle-timeout:** `access-token.idle-timeout` é `PT30M` (`application.yml`). Se o intervalo entre a captura e (k) puder passar de 30 min **e** (j) não confirmar a V10 aplicada, um token expirado também daria "invalid access token" (falso positivo) — recapture via novo login antes do deploy nesse caso.
 
 - [ ] **(e) Escalar o backend para 0 e confirmar que não há writers.** Espere a terminação e zero sessões de aplicação antes do backup final.
 
@@ -124,7 +133,7 @@ EOF
     "SELECT count(*) FROM pg_stat_activity WHERE datname='projeto_es' AND backend_type='client backend' AND state <> 'idle' AND pid <> pg_backend_pid();"
   ```
 
-  O resultado deve ser `0`: qualquer valor não-zero indica consulta/escrita ativa da aplicação (autovacuum e `pg_dump` são excluídos pelo filtro). Espere zerar antes do backup final.
+  O resultado deve ser `0`: qualquer valor não-zero indica sessão ativa (aplicação ou operador). O autovacuum (`backend_type` próprio) é excluído; `pg_dump` e sessões de operador aparecem como `client backend` ativos — aguarde terminarem antes do backup final.
 
 - [ ] **(f) Backup final com prefixo preservado, sha256 off-host e restore isolado cronometrado.** Use um prefixo dedicado (não entra na rotação dos backups agendados `backup-projeto_es-*`) e confirme o mesmo sha256 no host e no destino off-host.
 
@@ -139,13 +148,23 @@ EOF
   Faça um **restore real cronometrado** do dump em um banco **isolado/descartável** (sem tráfego) e registre a duração. `scripts/restore-postgres.sh` mira **produção** e não serve para este ensaio; use `psql` direto num banco scratch, com transação única e `ON_ERROR_STOP`:
 
   ```bash
-  : "${DUMP:?defina no gate (f)}"
+  : "${DUMP:?o comando de backup acima (mesmo gate) não definiu DUMP — rode-o antes do restore}"
   : "${PGUSER:?defina no gate (e)}"
+  DUMP_BYTES="$(stat -c '%s' "$DUMP")"
+  AVAIL_BYTES="$(k3s kubectl -n simplimei exec statefulset/postgres -- df -PB1 /var/lib/postgresql/data | awk 'NR==2{print $4}')"
+  [ -n "$AVAIL_BYTES" ] && [ "$AVAIL_BYTES" -gt "$DUMP_BYTES" ] \
+    || { echo "espaço livre no PVC insuficiente: dump=$DUMP_BYTES bytes, livre=$AVAIL_BYTES bytes" >&2; exit 1; }
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'DROP DATABASE IF EXISTS dpop_restore_check WITH (FORCE);'
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'CREATE DATABASE dpop_restore_check;'
-  time k3s kubectl -n simplimei exec -i statefulset/postgres -- \
-    psql -U "$PGUSER" -d dpop_restore_check --single-transaction -v ON_ERROR_STOP=1 < "$DUMP"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d dpop_restore_check -c '\dt'
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'DROP DATABASE dpop_restore_check;'
+  restore_rc=0
+  time {
+    k3s kubectl -n simplimei exec -i statefulset/postgres -- \
+      psql -U "$PGUSER" -d dpop_restore_check --single-transaction -v ON_ERROR_STOP=1 < "$DUMP" || restore_rc=$?
+  }
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d dpop_restore_check -c '\dt' || true
+  # Limpeza mesmo em falha; WITH (FORCE) (PG 13+) encerra sessões remanescentes no banco scratch.
+  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d postgres -c 'DROP DATABASE IF EXISTS dpop_restore_check WITH (FORCE);' || true
+  [ "$restore_rc" -eq 0 ] || { echo "restore isolado falhou (rc=$restore_rc)" >&2; exit "$restore_rc"; }
   ```
 
   `pg_restore --list` não se aplica a um dump SQL puro; quando usado, é apenas suplementar — não substitui o restore isolado. Procedimento geral: §Backup / Restore.
@@ -197,8 +216,12 @@ EOF
     fi
   fi
 
-  read -r GEN OBS UPD AVAIL DESIRED <<< "$(k3s kubectl -n simplimei get deploy backend \
+  STATUS_LINE="$(k3s kubectl -n simplimei get deploy backend \
     -o jsonpath='{.metadata.generation} {.status.observedGeneration} {.status.updatedReplicas} {.status.availableReplicas} {.spec.replicas}')"
+  [ -n "$STATUS_LINE" ] || { echo 'status do deployment vazio' >&2; exit 1; }
+  read -r -a STATUS_FIELDS <<< "$STATUS_LINE"
+  [ "${#STATUS_FIELDS[@]}" -eq 5 ] || { echo "status inesperado (esperados 5 campos): $STATUS_LINE" >&2; exit 1; }
+  GEN="${STATUS_FIELDS[0]}"; OBS="${STATUS_FIELDS[1]}"; UPD="${STATUS_FIELDS[2]}"; AVAIL="${STATUS_FIELDS[3]}"; DESIRED="${STATUS_FIELDS[4]}"
   [ "$GEN" = "$OBS" ]      || { echo "generation=$GEN != observedGeneration=$OBS" >&2; exit 1; }
   [ "$UPD" = "$DESIRED" ]  || { echo "updatedReplicas=$UPD != desired=$DESIRED" >&2; exit 1; }
   [ "$AVAIL" = "$DESIRED" ] || { echo "availableReplicas=$AVAIL != desired=$DESIRED" >&2; exit 1; }
@@ -218,11 +241,11 @@ EOF
     "SELECT count(*) FROM flyway_schema_history WHERE success = false;"
   ```
 
-  Antes de classificar o estado, exija **lista vazia** (nenhuma migração/DML de `access_tokens` em andamento):
+  Antes de classificar o estado, exija **lista vazia** (nenhuma migração/DML de V9/V10/V11 em andamento — `access_tokens`, `bank_accounts`, `devices`, `dpop_proof_jtis`):
 
   ```bash
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND query ILIKE '%access_tokens%';"
+    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%');"
   ```
 
   Schema (nomes exatos das migrations V9/V10/V11 do backend `origin/dev`):
@@ -253,20 +276,40 @@ EOF
 
   ```bash
   : "${PRE_V10_TOKEN:?capture o token em (d2)}"
-  : "${DPOP_KEY_FILE:?use a mesma chave efêmera do login canário}"
+  : "${CANARY_KEY_DIR:?diretório da chave canário definido em (d2)}"
+  : "${CANARY_JKT:?jkt da chave canário registrado em (d2)}"
+  [ -f "$DPOP_KEY_FILE" ] || { echo "chave canária ausente em (k): $DPOP_KEY_FILE" >&2; exit 1; }
+  CANARY_ID="canary-$(date -u +%Y%m%dT%H%M%SZ)-$$"
   # Assine nova prova com ath = base64url(sha256(token)); o token vai por stdin (sem argv/log).
   PROOF_CANARY="$(printf '%s' "$PRE_V10_TOKEN" | node scripts/dpop-proof-raw.mjs GET "https://<HOST>/api/<rota-protegida>" --token-stdin)"
+  ACTUAL_JKT="$(canary_jkt)"
+  [ "$ACTUAL_JKT" = "$CANARY_JKT" ] || { echo "jkt da chave em (k) difere do registrado em (d2)" >&2; exit 1; }
   CANARY_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --cacert '<root-ca>' \
     -H "Authorization: DPoP $PRE_V10_TOKEN" -H "DPoP: $PROOF_CANARY" \
+    -H "X-Correlation-ID: $CANARY_ID" \
     "https://<HOST>/api/<rota-protegida>")"
   [ "$CANARY_CODE" = '401' ] || { echo "canário deveria retornar 401, retornou $CANARY_CODE" >&2; exit 1; }
-  # O 401 tem de vir do lookup do token (V10 apagou), não do esquema/prova:
-  k3s kubectl -n simplimei logs deploy/backend --since=10m \
-    | grep -F 'Request rejected: invalid access token' >/dev/null \
-    || { echo 'log sem "Request rejected: invalid access token": 401 pode ser de esquema/prova DPoP (falso positivo)' >&2; exit 1; }
+  # O 401 tem de vir do lookup do token (V10 apagou), não do esquema/prova.
+  # Correlacione por X-Correlation-ID (o backend o propaga ao traceId), como em
+  # scripts/dpop-smoke.sh:117-122.
+  CANARY_LOGS=""
+  for _ in 1 2 3 4 5; do
+    CANARY_LOGS="$(k3s kubectl -n simplimei logs deploy/backend --since=10m 2>/dev/null | grep -F "$CANARY_ID" || true)"
+    [ -n "$CANARY_LOGS" ] && break
+    sleep 1
+  done
+  printf '%s\n' "$CANARY_LOGS" | grep -F 'Request rejected: invalid access token' >/dev/null \
+    || { echo "nenhuma linha com $CANARY_ID e 'invalid access token': 401 pode ser de esquema/prova (falso positivo)" >&2; exit 1; }
+  if printf '%s\n' "$CANARY_LOGS" | grep -F 'Request rejected: DPoP proof' >/dev/null; then
+    echo "linha de $CANARY_ID contém 'Request rejected: DPoP proof': a prova foi rejeitada, não o token" >&2
+    exit 1
+  fi
+  # Limpeza do material canário (chave efêmera e token em memória):
+  rm -rf "$CANARY_KEY_DIR"
+  unset PRE_V10_TOKEN DPOP_KEY_FILE CANARY_KEY_DIR CANARY_JKT PROOF_LOGIN PROOF_CANARY CANARY_LOGS
   ```
 
-  O motivo esperado vem de `AccessTokenService.authenticate` → `InvalidAccessTokenException` (a V10 apaga os tokens, então o hash não existe e o lookup falha; a prova só precisa ser válida — `htu`/`htm`/`iat`/`ath` — para chegar ao lookup). Se o log mostrar `Request rejected: DPoP proof ...`, o 401 é de prova e não conta.
+  O motivo esperado vem de `AccessTokenService.authenticate` → `InvalidAccessTokenException` (a V10 apaga os tokens, então o hash não existe e o lookup falha; a prova só precisa ser válida — `htu`/`htm`/`iat`/`ath` — para chegar ao lookup). A linha de log precisa conter o `X-Correlation-ID` **e** `Request rejected: invalid access token`; qualquer linha do mesmo ID com `Request rejected: DPoP proof` invalida o gate (a prova foi rejeitada, não o token).
 
   Em seguida, rode §DPoP (I21) → §Produção (após #55/#56) com `SMOKE_ENV=prod` (login-only) e exija `ssl_verify_result=0` e login/rota protegida passando. **Não** valide `SELECT count(*) FROM access_tokens = 0`: o primeiro login novo já repovoa a tabela; a prova do logout global é o token pré-V10 rejeitado. Sem tokens, provas ou senhas na evidência.
 
