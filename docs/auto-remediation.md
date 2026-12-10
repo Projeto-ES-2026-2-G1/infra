@@ -38,6 +38,19 @@ O backend é `replicas: 1` com `strategy: Recreate` (`k8s/base/deployment.yaml`)
 
 - `sudo ALERT_WEBHOOK_URL=... provision/observability.sh` verde e Secret montado.
 - Alerta sintético: firing entregue em ~30s e resolved em até ~6 min (`group_interval: 5m`; evidência com timestamps das duas mensagens).
-- `BackendUnavailable` real entregue e resolvido: antes de qualquer `rollout undo`, verifique o estado das migrações: primeiro defina `PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"` (mesma atribuição do runbook gate (j)) e então conte com `k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc "SELECT count(*) FROM flyway_schema_history WHERE version IN ('9','10','11');"`. Qualquer linha V9/V10/V11 (sucesso ou falha) → `rollout undo`/rollback de imagem é **PROIBIDO** (forward-only; a imagem antiga falha no `validate-on-migrate` e a V10 NOT NULL quebra o login): corrija para frente com uma imagem corrigida, conforme runbook §Rollout forward-only DPoP (V9/V10/V11) e §Política de falha (forward-only). Somente com count==0 (nenhuma linha V9/V10/V11) o teste sintético de undo é permitido e pode usar `rollout undo`: `k3s kubectl -n simplimei set image deploy/backend backend=invalid:invalid` (derruba a única réplica porque o backend usa `strategy: Recreate`), aguardar o firing (~3 min), `k3s kubectl -n simplimei rollout undo deploy/backend` + `rollout status`, resolved em até ~6 min. Não usar `scale --replicas=0`: com spec=0 a regra (`available < spec`) não dispara — verificado com o KSM v2.20.0 real.
+- `BackendUnavailable` real entregue e resolvido: antes de qualquer `rollout undo`, verifique o estado das migrações com **falha fechada**. A atribuição `PGUSER` é a mesma do runbook gate (j); `set -euo pipefail` sozinho **não** basta — as guardas explícitas abaixo abortam mesmo sem `-e`:
+
+  ```bash
+  PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" || exit 1
+  [ -n "$PGUSER" ] || { echo 'erro: PGUSER vazio' >&2; exit 1; }
+  V911_COUNT="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c "SELECT count(*) FROM flyway_schema_history WHERE version IN ('9','10','11');")" || { echo 'erro: contagem V9/V10/V11 falhou' >&2; exit 1; }
+  case "$V911_COUNT" in
+    ''|*[!0-9]*) echo 'erro: contagem V9/V10/V11 não é inteiro' >&2; exit 1 ;;
+  esac
+  [ "$V911_COUNT" = "0" ] || { echo 'rollback proibido: existe linha V9/V10/V11 (forward-only)' >&2; exit 1; }
+  printf 'V9/V10/V11 count=%s\n' "$V911_COUNT"
+  ```
+
+  Qualquer linha V9/V10/V11 (sucesso ou falha) → `rollout undo`/rollback de imagem é **PROIBIDO** (forward-only; a imagem antiga falha no `validate-on-migrate` e a V10 NOT NULL quebra o login): corrija para frente com uma imagem corrigida, conforme runbook §Rollout forward-only DPoP (V9/V10/V11) e §Política de falha (forward-only). Somente com count==0 (nenhuma linha V9/V10/V11) o teste sintético de undo é permitido e pode usar `rollout undo`, **após** o fence acima. A checagem não é atômica (TOCTOU): o app pode reconectar entre o count e o undo — reconfirme o count e que não há writers imediatamente antes do teste sintético. Use `k3s kubectl -n simplimei set image deploy/backend backend=invalid:invalid` (derruba a única réplica porque o backend usa `strategy: Recreate`), aguarde o firing (~3 min), `k3s kubectl -n simplimei rollout undo deploy/backend` + `rollout status`, resolved em até ~6 min. Não usar `scale --replicas=0`: com spec=0 a regra (`available < spec`) não dispara — verificado com o KSM v2.20.0 real.
 - Recuperação nativa: pod de `kube-state-metrics` recriado sem intervenção.
 - `Watchdog` visível e `up{job="alertmanager"} == 1`.
