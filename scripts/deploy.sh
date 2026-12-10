@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Deploy da aplicação (Kustomize embutido no kubectl). Uso: scripts/deploy.sh [local|prod]
+# Deploy da aplicação (Kustomize embutido no kubectl). Uso: scripts/deploy.sh [local|lab|prod]
 set -euo pipefail
 
 ENV_NAME="${1:-${ENV:-prod}}"
 case "$ENV_NAME" in
-  local|prod) ;;
-  *) printf 'uso: %s [local|prod] (ou ENV=local|prod %s)\n' "$0" "$0" >&2; exit 2 ;;
+  local|lab|prod) ;;
+  *) printf 'uso: %s [local|lab|prod] (ou ENV=local|lab|prod %s)\n' "$0" "$0" >&2; exit 2 ;;
 esac
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -28,6 +28,60 @@ fi
 
 printf '[deploy] validando overlay %s\n' "$ENV_NAME"
 $KUBECTL kustomize "$OVERLAY" >/dev/null
+
+# prod declara o perfil Spring no overlay (issue #74): um patch sem alvo
+# correspondente é ignorado em silêncio pelo kustomize, então valide o render.
+# O guard falha-fechado (pipefail) e exige SPRING_PROFILES_ACTIVE exatamente
+# uma vez em todo o render, dentro do container `backend`, com valor `prod`.
+if [ "$ENV_NAME" = "prod" ] && ! $KUBECTL kustomize "$OVERLAY" | awk '
+  function finalize() {
+    if (container_name == "backend" && container_has_spring && container_spring_value == "prod") spring_ok = 1
+    container_name = ""; container_has_spring = 0; container_spring_value = ""; pending_spring = 0
+  }
+  { line = $0 }
+  line ~ /^[[:space:]]*containers:[[:space:]]*$/ {
+    finalize(); match(line, /^ */); containers_indent = RLENGTH; in_containers = 1; next
+  }
+  !in_containers { next }
+  line ~ /^[[:space:]]*$/ { next }
+  {
+    match(line, /^ */); indent = RLENGTH
+    if (indent < containers_indent) { finalize(); in_containers = 0; next }
+    if (indent == containers_indent) {
+      if (substr(line, containers_indent + 1, 1) == "-") { finalize(); next }
+      finalize(); in_containers = 0; next
+    }
+    if (indent == containers_indent + 2) {
+      if (substr(line, containers_indent + 3, 1) == "-") {
+        name = line
+        sub(/^[[:space:]]*-[[:space:]]*name:[[:space:]]*/, "", name)
+        gsub(/[[:space:]]+$/, "", name)
+        pending_spring = (name == "SPRING_PROFILES_ACTIVE")
+        if (pending_spring) { container_has_spring = 1; spring_count++ }
+      } else {
+        if (line ~ /^[[:space:]]*name:[[:space:]]/) {
+          name = line
+          sub(/^[[:space:]]*name:[[:space:]]*/, "", name)
+          gsub(/[[:space:]]+$/, "", name)
+          container_name = name
+        }
+        pending_spring = 0
+      }
+      next
+    }
+    if (indent == containers_indent + 4 && pending_spring) {
+      value = line
+      sub(/^[[:space:]]*value:[[:space:]]*/, "", value)
+      gsub(/[[:space:]]+$/, "", value)
+      if (value == "prod") container_spring_value = "prod"
+      pending_spring = 0
+    }
+  }
+  END { finalize(); exit !(spring_count == 1 && spring_ok == 1) }
+'; then
+  printf 'erro: overlay prod sem SPRING_PROFILES_ACTIVE=prod (exatamente uma vez) no container backend\n' >&2
+  exit 1
+fi
 
 if ! $KUBECTL get namespace simplimei >/dev/null 2>&1; then
   printf 'erro: namespace "simplimei" não existe. Crie com:\n  %s create namespace simplimei\n' "$KUBECTL" >&2
