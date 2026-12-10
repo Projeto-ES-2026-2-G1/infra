@@ -32,7 +32,7 @@ _(cluster K3s na VM)_
 
 ## Rollout forward-only DPoP (V9/V10/V11)
 
-Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **digest imutável**. As migrações `V9__create_devices_and_dpop_proof_jtis.sql`, `V10__bind_access_tokens_to_devices.sql` e `V11__change_bank_account_balances_to_numeric.sql` vêm do backend em `origin/dev` e viajam no **mesmo artefato**: a V10 apaga todos os tokens existentes (`DELETE FROM access_tokens`) — o logout global é esperado — e torna `access_tokens.device_id` obrigatório; a V11 converte `bank_accounts.initial_balance`/`current_balance` para `NUMERIC`.
+Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **digest imutável**. As migrações `V9__create_devices_and_dpop_proof_jtis.sql` e `V10__bind_access_tokens_to_devices.sql` vêm do backend em `origin/dev`; a `V11__change_bank_account_balances_to_numeric.sql` é exigida somente no artefato de promoção (`BACKEND_COMMIT`) e, se o `ls-tree` desse commit não listar a V11, o gate (j) para (sinal de artefato errado). As três viajam no **mesmo artefato**: a V10 apaga todos os tokens existentes (`DELETE FROM access_tokens`) — o logout global é esperado — e torna `access_tokens.device_id` obrigatório; a V11 converte `bank_accounts.initial_balance`/`current_balance` para `NUMERIC`.
 
 Este procedimento é **forward-only**: execute os gates na ordem e não pule nenhum. Procedimentos existentes são referenciados, não repetidos: TLS em §TLS / HTTPS, smoke DPoP em §DPoP (I21) (produção em §Produção (após #55/#56)) e backup/restore em §Backup / Restore. O aceite em VM depende de #55 (bootstrap) e é acompanhado em #56; o smoke que fecha #73 é o de §DPoP (I21) → §Produção (após #55/#56).
 
@@ -112,15 +112,32 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   }
   PROOF_LOGIN="$(node scripts/dpop-proof-raw.mjs POST "https://<HOST>/api/auth/login")"
   CANARY_JKT="$(canary_jkt)"   # jkt (RFC 7638) da chave, conferido em (k)
-  LOGIN_JSON="$(jq -n --arg id "$SMOKE_USER" --arg pw "$SMOKE_PASS" '{identifier:$id, password:$pw}')"
+  # Credenciais só por stdin (NUL-delimited) para um serializador estático: nunca em argv.
+  LOGIN_JSON="$(printf '%s\0' "$SMOKE_USER" "$SMOKE_PASS" | node -e '
+    const values = [];
+    let value = "";
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", chunk => {
+      value += chunk;
+      let index;
+      while ((index = value.indexOf("\0")) !== -1) {
+        values.push(value.slice(0, index));
+        value = value.slice(index + 1);
+      }
+    });
+    process.stdin.on("end", () => process.stdout.write(JSON.stringify({ identifier: values[0], password: values[1] })));
+  ')"
+  # Cabeçalhos em arquivo de config curl (subshell umask 077) no diretório da chave (0700): prova fora de argv.
+  (umask 077; printf 'header = "DPoP: %s"\nheader = "Content-Type: application/json"\n' \
+    "$PROOF_LOGIN" > "$CANARY_KEY_DIR/login-curl.conf")
   PRE_V10_TOKEN="$(printf '%s' "$LOGIN_JSON" | curl -sS --cacert '<root-ca>' \
-    -H "DPoP: $PROOF_LOGIN" -H 'Content-Type: application/json' \
+    --config "$CANARY_KEY_DIR/login-curl.conf" \
     --data @- "https://<HOST>/api/auth/login" | jq -er '.token')"
   unset LOGIN_JSON
   [ -n "$PRE_V10_TOKEN" ] || { echo 'login canário não retornou token' >&2; exit 1; }
   ```
 
-  O token é opaco e fica só na variável `PRE_V10_TOKEN`; a senha vai ao `curl` por stdin (não por argv); a chave fica em `$CANARY_KEY_DIR` (`0600`) e é removida em (k) (ou pelo `trap` se o shell sair). **Caveat de idle-timeout:** `access-token.idle-timeout` é `PT30M` (`application.yml`). Se o intervalo entre a captura e (k) puder passar de 30 min **e** (j) não confirmar a V10 aplicada, um token expirado também daria "invalid access token" (falso positivo) — recapture via novo login antes do deploy nesse caso.
+  O token é opaco e fica só na variável `PRE_V10_TOKEN`; a senha vai ao `curl` por stdin (não por argv) e a prova vai por arquivo de config curl dentro de `$CANARY_KEY_DIR` (também fora de argv). A chave fica em `$CANARY_KEY_DIR` (`0600`) e é removida em (k) (ou pelo `trap` se o shell sair). **Caveat de idle-timeout:** `access-token.idle-timeout` é `PT30M` (`application.yml`). Se o intervalo entre a captura e (k) puder passar de 30 min **e** (j) não confirmar a V10 aplicada, um token expirado também daria "invalid access token" (falso positivo) — recapture via novo login antes do deploy nesse caso.
 
 - [ ] **(e) Escalar o backend para 0 e confirmar que não há writers.** Espere a terminação e zero sessões de aplicação antes do backup final.
 
@@ -232,7 +249,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   A identidade é o `imageID` do runtime CRI, não o digest do Docker config. Se o `imageID` não terminar no digest do `EXPECTED_IMAGE`, pode ser índice multi-arquitetura versus digest da plataforma: confirme no nó pelo método de §DPoP (I21), passo 5, e registre o formato observado no ensaio (b). Não trate comportamento do CRI como garantido.
 
-- [ ] **(j) Verificar Flyway (todas as migrações esperadas do BACKEND_COMMIT) e o schema.** Exija V9, V10 e V11 conforme o artefato (o backend `origin/dev` inclui as três), com `success=true`, na ordem, com os mesmos checksums do ensaio (b) e **zero** falhas. Confira a lista de migrações esperadas do commit:
+- [ ] **(j) Verificar Flyway (todas as migrações esperadas do BACKEND_COMMIT) e o schema.** Exija V9, V10 e, no artefato de promoção (`BACKEND_COMMIT`), a V11 — se o `ls-tree` abaixo não listar a V11, pare (sinal de artefato errado). Todas devem ter `success=true`, na ordem, com os mesmos checksums do ensaio (b) e **zero** falhas. Confira a lista de migrações esperadas do commit:
 
   ```bash
   : "${BACKEND_COMMIT:?defina no gate (a)}"
@@ -251,7 +268,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
     "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';"
   ```
 
-  Schema (nomes exatos das migrations V9/V10/V11 do backend `origin/dev`):
+  Schema (nomes exatos das migrations V9/V10/V11 do artefato de promoção, `BACKEND_COMMIT`; a V11 só se o commit a incluir — ver gate (j)):
 
   ```bash
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
@@ -287,9 +304,11 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   PROOF_CANARY="$(printf '%s' "$PRE_V10_TOKEN" | node scripts/dpop-proof-raw.mjs GET "https://<HOST>/api/<rota-protegida>" --token-stdin)"
   ACTUAL_JKT="$(canary_jkt)"
   [ "$ACTUAL_JKT" = "$CANARY_JKT" ] || { echo "jkt da chave em (k) difere do registrado em (d2)" >&2; exit 1; }
+  # Cabeçalhos em config curl (subshell umask 077) dentro do diretório canário: sem segredos em argv.
+  (umask 077; printf 'header = "Authorization: DPoP %s"\nheader = "DPoP: %s"\nheader = "X-Correlation-ID: %s"\n' \
+    "$PRE_V10_TOKEN" "$PROOF_CANARY" "$CANARY_ID" > "$CANARY_KEY_DIR/curl.conf")
   CANARY_CODE="$(curl -sS -o /dev/null -w '%{http_code}' --cacert '<root-ca>' \
-    -H "Authorization: DPoP $PRE_V10_TOKEN" -H "DPoP: $PROOF_CANARY" \
-    -H "X-Correlation-ID: $CANARY_ID" \
+    --config "$CANARY_KEY_DIR/curl.conf" \
     "https://<HOST>/api/<rota-protegida>")"
   [ "$CANARY_CODE" = '401' ] || { echo "canário deveria retornar 401, retornou $CANARY_CODE" >&2; exit 1; }
   # O 401 tem de vir do lookup do token (V10 apagou), não do esquema/prova.
