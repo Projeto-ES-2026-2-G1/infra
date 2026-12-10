@@ -32,7 +32,7 @@ _(cluster K3s na VM)_
 
 ## Rollout forward-only DPoP (V9/V10/V11)
 
-Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **digest imutável**. As migrações `V9__create_devices_and_dpop_proof_jtis.sql` e `V10__bind_access_tokens_to_devices.sql` vêm do backend em `origin/dev`; a `V11__change_bank_account_balances_to_numeric.sql` é exigida somente no artefato de promoção (`BACKEND_COMMIT`) e, se o `ls-tree` desse commit não listar a V11, o gate (j) para (sinal de artefato errado). As três viajam no **mesmo artefato**: a V10 apaga todos os tokens existentes (`DELETE FROM access_tokens`) — o logout global é esperado — e torna `access_tokens.device_id` obrigatório; a V11 converte `bank_accounts.initial_balance`/`current_balance` para `NUMERIC`.
+Promoção do backend com DPoP (issues #55 e #56; smoke de aceite #73) por **digest imutável**. As migrações `V9__create_devices_and_dpop_proof_jtis.sql`, `V10__bind_access_tokens_to_devices.sql` e `V11__change_bank_account_balances_to_numeric.sql` são todas exigidas no artefato de promoção (`BACKEND_COMMIT`): o gate (j) verifica o `ls-tree` e **falha (`exit != 0`)** se qualquer uma das três faltar (sinal de artefato errado) — nesse caso, pare. As três viajam no **mesmo artefato**: a V10 apaga todos os tokens existentes (`DELETE FROM access_tokens`) — o logout global é esperado — e torna `access_tokens.device_id` obrigatório; a V11 converte `bank_accounts.initial_balance`/`current_balance` para `NUMERIC`.
 
 Este procedimento é **forward-only**: execute os gates na ordem e não pule nenhum. Procedimentos existentes são referenciados, não repetidos: TLS em §TLS / HTTPS, smoke DPoP em §DPoP (I21) (produção em §Produção (após #55/#56)) e backup/restore em §Backup / Restore. O aceite em VM depende de #55 (bootstrap) e é acompanhado em #56; o smoke que fecha #73 é o de §DPoP (I21) → §Produção (após #55/#56).
 
@@ -249,11 +249,21 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   A identidade é o `imageID` do runtime CRI, não o digest do Docker config. Se o `imageID` não terminar no digest do `EXPECTED_IMAGE`, pode ser índice multi-arquitetura versus digest da plataforma: confirme no nó pelo método de §DPoP (I21), passo 5, e registre o formato observado no ensaio (b). Não trate comportamento do CRI como garantido.
 
-- [ ] **(j) Verificar Flyway (todas as migrações esperadas do BACKEND_COMMIT) e o schema.** Exija V9, V10 e, no artefato de promoção (`BACKEND_COMMIT`), a V11 — se o `ls-tree` abaixo não listar a V11, pare (sinal de artefato errado). Todas devem ter `success=true`, na ordem, com os mesmos checksums do ensaio (b) e **zero** falhas. Confira a lista de migrações esperadas do commit:
+- [ ] **(j) Verificar Flyway (todas as migrações esperadas do BACKEND_COMMIT) e o schema.** Exija V9, V10 e V11 no artefato de promoção (`BACKEND_COMMIT`): o bloco abaixo imprime o `ls-tree` e **falha (`exit != 0`)** se qualquer uma das três não estiver presente — se falhar, pare (sinal de artefato errado). Todas devem ter `success=true`, na ordem, com os mesmos checksums do ensaio (b) e **zero** falhas. Confira a lista de migrações esperadas do commit:
 
   ```bash
   : "${BACKEND_COMMIT:?defina no gate (a)}"
-  git -C '<backend>' ls-tree --name-only "$BACKEND_COMMIT" src/main/resources/db/migration/
+  BACKEND_MIGRATIONS="$(git -C '<backend>' ls-tree --name-only "$BACKEND_COMMIT" src/main/resources/db/migration/)"
+  printf '%s\n' "$BACKEND_MIGRATIONS"
+  for migration in \
+    V9__create_devices_and_dpop_proof_jtis.sql \
+    V10__bind_access_tokens_to_devices.sql \
+    V11__change_bank_account_balances_to_numeric.sql; do
+    if ! printf '%s\n' "$BACKEND_MIGRATIONS" | awk -v want="$migration" '{ n=split($0, p, "/"); if (p[n] == want) found=1 } END { exit !found }'; then
+      echo "erro: migração obrigatória ausente no BACKEND_COMMIT $BACKEND_COMMIT: $migration" >&2
+      exit 1
+    fi
+  done
   PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
     "SELECT installed_rank, version, success, checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;"
