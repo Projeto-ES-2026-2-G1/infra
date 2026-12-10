@@ -278,7 +278,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
     "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';"
   ```
 
-  Schema (nomes exatos das migrations V9/V10/V11 do artefato de promoção, `BACKEND_COMMIT`; a V11 só se o commit a incluir — ver gate (j)):
+  Schema (nomes exatos das migrations V9/V10/V11, todas obrigatórias no artefato de promoção `BACKEND_COMMIT` — se alguma faltar, o gate (j) já terá falhado; este bloco só lista os nomes a conferir):
 
   ```bash
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
