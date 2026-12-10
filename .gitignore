@@ -8,8 +8,6 @@ secrets*.env
 # backup da CA interna (runbook §Backup) — material crítico, só fora do repo
 simplimei-root-ca.secret.yaml
 simplimei-root-ca.crt
-# Chave DPoP local gerada por scripts/dpop-proof-raw.mjs (como no backend)
-.dpop-key.json
 core
 core.*
 *.core
