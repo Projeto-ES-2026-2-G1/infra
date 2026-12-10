@@ -155,12 +155,18 @@ set -euo pipefail
   k3s kubectl -n simplimei scale deploy/backend --replicas=0
   k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s
   k3s kubectl -n simplimei get pods -l app=backend        # deve listar nenhum pod
-  PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
-    "SELECT count(*) FROM pg_stat_activity WHERE datname='projeto_es' AND backend_type='client backend' AND state <> 'idle' AND pid <> pg_backend_pid();"
+  PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" || exit 1
+  [ -n "$PGUSER" ] || { echo 'erro: PGUSER vazio' >&2; exit 1; }
+  ACTIVE_SESSIONS="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT count(*) FROM pg_stat_activity WHERE datname='projeto_es' AND backend_type='client backend' AND state <> 'idle' AND pid <> pg_backend_pid();")" || { echo 'erro: consulta de sessões ativas falhou' >&2; exit 1; }
+  case "$ACTIVE_SESSIONS" in
+    ''|*[!0-9]*) echo 'erro: contagem de sessões ativas não é inteiro' >&2; exit 1 ;;
+  esac
+  [ "$ACTIVE_SESSIONS" = "0" ] || { echo "erro: $ACTIVE_SESSIONS sessão(ões) ativa(s) (exigido zero)" >&2; exit 1; }
+  printf 'sessões ativas: %s\n' "$ACTIVE_SESSIONS"
   ```
 
-  O resultado deve ser `0`: qualquer valor não-zero indica sessão ativa (aplicação ou operador). O autovacuum (`backend_type` próprio) é excluído; `pg_dump` e sessões de operador aparecem como `client backend` ativos — aguarde terminarem antes do backup final.
+  O resultado deve ser `0` (o valor observado é impresso como evidência): qualquer valor não-zero indica sessão ativa (aplicação ou operador) e o gate **aborta**. A SQL exclui três casos: `backend_type='client backend'` exclui o autovacuum (que tem `backend_type` próprio); `state <> 'idle'` descarta conexões ociosas; e `pid <> pg_backend_pid()` exclui a própria sessão do `psql` desta consulta (senão ela se contaria). `pg_dump` e sessões de operador aparecem como `client backend` ativos — aguarde terminarem antes do backup final.
 
 - [ ] **(f) Backup final com prefixo preservado, sha256 off-host e restore isolado cronometrado.** Use um prefixo dedicado (não entra na rotação dos backups agendados `backup-projeto_es-*`) e confirme o mesmo sha256 no host e no destino off-host.
 
