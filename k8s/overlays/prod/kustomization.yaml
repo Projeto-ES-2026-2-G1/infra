@@ -16,25 +16,6 @@ patches:
         path: /spec/template/spec/imagePullSecrets
         value:
           - name: ghcr-pull
-  # Perfil Spring só em produção (issue I22). Strategic-merge por nome do
-  # container para não depender do índice em containers[]; envFrom do base
-  # (Secret simplimei-backend) permanece intacto.
-  - target:
-      kind: Deployment
-      name: backend
-    patch: |-
-      apiVersion: apps/v1
-      kind: Deployment
-      metadata:
-        name: backend
-      spec:
-        template:
-          spec:
-            containers:
-              - name: backend
-                env:
-                  - name: SPRING_PROFILES_ACTIVE
-                    value: prod
   - target:
       kind: Ingress
       name: backend
