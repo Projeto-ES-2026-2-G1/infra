@@ -253,7 +253,7 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
 
   ```bash
   : "${BACKEND_COMMIT:?defina no gate (a)}"
-  BACKEND_MIGRATIONS="$(git -C '<backend>' ls-tree --name-only "$BACKEND_COMMIT" src/main/resources/db/migration/)"
+  BACKEND_MIGRATIONS="$(git -C '<backend>' ls-tree -r --name-only "$BACKEND_COMMIT" src/main/resources/db/migration/)"
   printf '%s\n' "$BACKEND_MIGRATIONS"
   for migration in \
     V9__create_devices_and_dpop_proof_jtis.sql \
