@@ -32,8 +32,14 @@ $KUBECTL kustomize "$OVERLAY" >/dev/null
 # prod declara o perfil Spring no overlay (issue #74): um patch sem alvo
 # correspondente é ignorado em silêncio pelo kustomize, então valide o render.
 # O guard falha-fechado (pipefail) e exige SPRING_PROFILES_ACTIVE exatamente
-# uma vez em todo o render, dentro do container `backend`, com valor `prod`.
-# A entrada é sempre a saída de `kubectl kustomize` por construção, mas dois
+# uma vez, apenas no documento Deployment/backend do render, dentro do
+# container `backend`, com valor simples `prod`. O parser acompanha as
+# fronteiras de documento (`---`/início), captura o `kind:` (indentação 0) e
+# o primeiro `name:` com indentação 2 do documento (metadata.name), e só
+# processa containers/env quando kind==Deployment && name==backend — assim um
+# literal embutido num ConfigMap com um falso container backend não satisfaz
+# o guard. Assume-se que metadata precede spec na saída do kustomize; a
+# entrada é sempre a saída de `kubectl kustomize` por construção, mas dois
 # formatos de indentação são aceitos: (a) saída do kustomize, com `- env:`
 # alinhado ao item do container (containers: em N, itens de env em N+2, chaves
 # em N+4 e `name:` do container em N+2) e (b) YAML escrito à mão, com
@@ -68,8 +74,17 @@ if [ "$ENV_NAME" = "prod" ] && ! $KUBECTL kustomize "$OVERLAY" | awk '
     }
   }
   { line = $0 }
+  line ~ /^---([[:space:]]|$)/ {
+    finalize(); doc_kind = ""; doc_name = ""; doc_name_seen = 0; in_containers = 0; next
+  }
+  line ~ /^kind:[[:space:]]/ {
+    doc_kind = line; sub(/^kind:[[:space:]]*/, "", doc_kind); gsub(/[[:space:]]+$/, "", doc_kind)
+  }
+  !doc_name_seen && line ~ /^  name:[[:space:]]/ {
+    doc_name = line; sub(/^[[:space:]]*name:[[:space:]]*/, "", doc_name); gsub(/[[:space:]]+$/, "", doc_name); doc_name_seen = 1
+  }
   !in_containers {
-    if (line ~ /^[[:space:]]*containers:[[:space:]]*$/) {
+    if (line ~ /^[[:space:]]*containers:[[:space:]]*$/ && doc_kind == "Deployment" && doc_name == "backend") {
       finalize(); match(line, /^ */); containers_indent = RLENGTH; in_containers = 1
     }
     next
