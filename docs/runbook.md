@@ -80,6 +80,10 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   ```bash
   kubectl -n simplimei exec statefulset/postgres -- psql -U projeto_es -d projeto_es -c \
     "SELECT installed_rank, version, checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;"
+  # Registro consumido pelo gate (j): versão|success|checksum, na ordem de aplicação.
+  FLYWAY_ENSAIO="$(kubectl -n simplimei exec statefulset/postgres -- psql -U projeto_es -d projeto_es -tAc \
+    "SELECT version||'|'||success||'|'||checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;")"
+  printf '%s\n' "$FLYWAY_ENSAIO"
   kubectl -n simplimei get pod -l app=backend -o jsonpath='{.items[0].status.containerStatuses[0].imageID}{"\n"}'
   ```
 
@@ -267,8 +271,20 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)"
   k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
     "SELECT installed_rank, version, success, checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
-    "SELECT count(*) FROM flyway_schema_history WHERE success = false;"
+  : "${FLYWAY_ENSAIO:?defina no gate (b)}"
+  # Assertiva fail-closed (não apenas imprime): mesma string do ensaio (b) cobre
+  # presença/ordem/success/checksum; qualquer divergência aborta o gate.
+  FLYWAY_ATUAL="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
+    "SELECT version||'|'||success||'|'||checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;")"
+  printf 'ensaio (b):\n%s\nprodução (j):\n%s\n' "$FLYWAY_ENSAIO" "$FLYWAY_ATUAL"
+  if [ "$FLYWAY_ATUAL" != "$FLYWAY_ENSAIO" ]; then
+    echo 'erro: Flyway diverge do ensaio (b) — versões/ordem/success/checksum' >&2
+    diff <(printf '%s\n' "$FLYWAY_ENSAIO") <(printf '%s\n' "$FLYWAY_ATUAL") >&2 || true
+    exit 1
+  fi
+  FALHAS="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
+    "SELECT count(*) FROM flyway_schema_history WHERE success = false;")"
+  [ "$FALHAS" = "0" ] || { echo "erro: Flyway com $FALHAS migração(ões) success=false (exigido zero)" >&2; exit 1; }
   ```
 
   Antes de classificar o estado, exija **lista vazia** (nenhuma migração/DML de V9/V10/V11 em andamento — `access_tokens`, `bank_accounts`, `devices`, `dpop_proof_jtis`):
