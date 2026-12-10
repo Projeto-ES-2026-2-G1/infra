@@ -13,6 +13,11 @@ const ALGORITHM = { name: 'ECDSA', namedCurve: 'P-256' };
 const KEY_FILE = process.env.DPOP_KEY_FILE ?? '.dpop-key.json';
 
 const [method, literalUrl, tokenInput] = process.argv.slice(2);
+if (!method || !literalUrl || (tokenInput !== undefined && tokenInput !== '--token-stdin')) {
+  console.error('uso: node scripts/dpop-proof-raw.mjs <METODO> <HTU_LITERAL> [--token-stdin]');
+  process.exit(1);
+}
+// O token só entra por stdin (--token-stdin); nunca por argv/log.
 const accessToken = tokenInput === '--token-stdin'
   ? (await new Promise((resolve, reject) => {
       let value = '';
@@ -21,11 +26,7 @@ const accessToken = tokenInput === '--token-stdin'
       process.stdin.on('end', () => resolve(value.replace(/\r?\n$/, '')));
       process.stdin.on('error', reject);
     }))
-  : tokenInput;
-if (!method || !literalUrl) {
-  console.error('uso: node scripts/dpop-proof-raw.mjs <METODO> <HTU_LITERAL> [--token-stdin]');
-  process.exit(1);
-}
+  : undefined;
 
 const base64url = (data) => Buffer.from(data).toString('base64url');
 
