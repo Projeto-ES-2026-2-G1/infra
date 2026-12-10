@@ -23,7 +23,7 @@ Zero componente novo. A I4 fecha a cadeia **Prometheus → Alertmanager → dest
 
 ## Backend (`BackendUnavailable`)
 
-O backend é `replicas: 1` com `strategy: Recreate` (`k8s/base/deployment.yaml`): qualquer restart derruba a única réplica por alguns segundos. Escalar para 2 antes só evita downtime se o backend suportar múltiplas instâncias — com `Recreate`, o rollout ainda derruba todas as réplicas de uma vez; prefira janela de manutenção. Depois do rollout, valide `/api/health` e `/api/health/db`.
+O backend é `replicas: 1` com `strategy: Recreate` (`k8s/base/deployment.yaml`): qualquer restart derruba a única réplica por alguns segundos. Escalar para 2 antes só evita downtime se o backend suportar múltiplas instâncias — com `Recreate`, o rollout ainda derruba todas as réplicas de uma vez; prefira janela de manutenção. Depois do rollout, valide `/api/health` e `/api/health/db`. **Antes de qualquer `rollout undo`/rollback de imagem, verifique o estado das migrações V9/V10/V11**: depois que qualquer uma foi aplicada, rollback de imagem é proibido (forward-only) e a recuperação é corrigir para frente com uma imagem corrigida — ver runbook §Rollout forward-only DPoP (V9/V10/V11) e §Política de falha (forward-only).
 
 ## Limites conhecidos (aceitos nesta entrega)
 
@@ -38,6 +38,6 @@ O backend é `replicas: 1` com `strategy: Recreate` (`k8s/base/deployment.yaml`)
 
 - `sudo ALERT_WEBHOOK_URL=... provision/observability.sh` verde e Secret montado.
 - Alerta sintético: firing entregue em ~30s e resolved em até ~6 min (`group_interval: 5m`; evidência com timestamps das duas mensagens).
-- `BackendUnavailable` real entregue e resolvido: `k3s kubectl -n simplimei set image deploy/backend backend=invalid:invalid` (derruba a única réplica porque o backend usa `strategy: Recreate`), aguardar o firing (~3 min), `k3s kubectl -n simplimei rollout undo deploy/backend` + `rollout status`, resolved em até ~6 min. Não usar `scale --replicas=0`: com spec=0 a regra (`available < spec`) não dispara — verificado com o KSM v2.20.0 real.
+- `BackendUnavailable` real entregue e resolvido: antes de qualquer `rollout undo`, verifique o estado das migrações com `k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc "SELECT count(*) FROM flyway_schema_history WHERE version IN ('9','10','11') AND success = true;"` (`PGUSER` como no runbook gate (j)). Se o count for **diferente de 0**, `rollout undo`/rollback de imagem é **PROIBIDO** (a imagem antiga falha no `validate-on-migrate` e a V10 NOT NULL quebra o login): corrija para frente com uma imagem corrigida, conforme runbook §Rollout forward-only DPoP (V9/V10/V11) e §Política de falha (forward-only). Somente com count==0 o teste sintético pode usar `rollout undo`: `k3s kubectl -n simplimei set image deploy/backend backend=invalid:invalid` (derruba a única réplica porque o backend usa `strategy: Recreate`), aguardar o firing (~3 min), `k3s kubectl -n simplimei rollout undo deploy/backend` + `rollout status`, resolved em até ~6 min. Não usar `scale --replicas=0`: com spec=0 a regra (`available < spec`) não dispara — verificado com o KSM v2.20.0 real.
 - Recuperação nativa: pod de `kube-state-metrics` recriado sem intervenção.
 - `Watchdog` visível e `up{job="alertmanager"} == 1`.
