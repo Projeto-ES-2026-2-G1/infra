@@ -38,6 +38,12 @@ Este procedimento é **forward-only**: execute os gates na ordem e não pule nen
 
 Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKEND_COMMIT`, `EXPECTED_IMAGE`, `PGUSER`, `DUMP`, `PRE_V10_TOKEN`, `DPOP_KEY_FILE`, `CANARY_KEY_DIR`, `CANARY_JKT` e a função `canary_jkt`. Cada bloco dependente de variável começa com `: "${VAR:?mensagem}"` para falhar cedo se um gate anterior não tiver rodado. Os placeholders `<...>` devem ser substituídos antes de executar. Qualquer `exit` nestes blocos encerra o shell interativo e dispara o `trap` EXIT da chave canária (se (d2) já rodou); nesse caso recomece de (a) e, se já passou de (e), escale o backend de volta antes de recapturar o token em (d2).
 
+Execute o bloco abaixo **antes do gate (a)** — é obrigatório para todo o rollout: com `set -euo pipefail`, qualquer comando que falhar aborta o shell (dispara o `trap` EXIT da chave canária se (d2) já rodou) — recomece de (a) conforme a instrução acima; variáveis vazias ou stale de um passo falho não devem seguir para os gates seguintes.
+
+```bash
+set -euo pipefail
+```
+
 ### Gates obrigatórios (em ordem)
 
 - [ ] **(a) Registrar a identidade do artefato.** Registre na issue de acompanhamento (#56) o commit da infra, o commit-fonte do backend, o `EXPECTED_IMAGE` obtido **de forma independente** do overlay (registry/CI) e o último `LAST_KNOWN_GOOD`. O artefato é construído e publicado pelo CI do backend a partir de `BACKEND_COMMIT`; promova o digest publicado, nunca uma tag mutável.
@@ -277,6 +283,20 @@ Execute **todos os blocos desta seção no mesmo shell**: eles reutilizam `BACKE
   FLYWAY_ATUAL="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -tAc \
     "SELECT version||'|'||success||'|'||checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;")"
   printf 'ensaio (b):\n%s\nprodução (j):\n%s\n' "$FLYWAY_ENSAIO" "$FLYWAY_ATUAL"
+  # Forma exata independente do ensaio: exatamente 3 linhas, em ordem
+  # 9|true|checksum, 10|true|checksum, 11|true|checksum (checksum pode ser
+  # negativo — apenas não-vazio). Sem isto, ensaio e produção vazios
+  # passariam na igualdade abaixo.
+  if [ -z "$FLYWAY_ATUAL" ]; then
+    echo 'erro: Flyway vazio — esperadas exatamente 3 linhas (9|true|checksum, 10|true|checksum, 11|true|checksum)' >&2
+    exit 1
+  fi
+  if ! printf '%s\n' "$FLYWAY_ATUAL" | awk -F'|' '
+      $1 != (NR == 1 ? "9" : NR == 2 ? "10" : NR == 3 ? "11" : "") || $2 != "true" || $3 == "" || NF != 3 { bad=1 }
+      END { exit (bad || NR != 3) }'; then
+    echo 'erro: Flyway fora do formato exato — esperadas exatamente 3 linhas em ordem (9|true|checksum, 10|true|checksum, 11|true|checksum)' >&2
+    exit 1
+  fi
   if [ "$FLYWAY_ATUAL" != "$FLYWAY_ENSAIO" ]; then
     echo 'erro: Flyway diverge do ensaio (b) — versões/ordem/success/checksum' >&2
     diff <(printf '%s\n' "$FLYWAY_ENSAIO") <(printf '%s\n' "$FLYWAY_ATUAL") >&2 || true
@@ -513,9 +533,13 @@ neste smoke.
 
 Defina os caminhos absolutos dos checkouts e execute os blocos deste
 laboratório no mesmo shell: eles reutilizam `BACKEND_REPO`, `INFRA_DIR`,
-`TLS_DIR`, `TLS_HOST`, `NODE_IP` e `PF`. Ajuste os valores antes de começar:
+`TLS_DIR`, `TLS_HOST`, `NODE_IP` e `PF`. O primeiro bloco ativa
+`set -euo pipefail`: qualquer comando que falhar aborta o shell
+(fail-fast) — não prossiga com variáveis vazias/stale e recomece do
+primeiro bloco aplicável. Ajuste os valores antes de começar:
 
 ```bash
+set -euo pipefail
 BACKEND_REPO=/caminho/para/backend
 INFRA_DIR=/caminho/para/infra
 TLS_DIR=/tmp/opencode/lab-tls
@@ -627,7 +651,12 @@ printf 'probe TLS: OK\n'
    compare com o config digest do Docker, que pode ser outro formato:
 
 ```bash
-curl -fsSLo /tmp/crictl.tgz https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/crictl-v1.37.0-linux-amd64.tar.gz
+case "$(uname -m)" in
+  x86_64) CRICTL_ARCH=amd64 ;;
+  aarch64|arm64) CRICTL_ARCH=arm64 ;;
+  *) echo "erro: arquitetura não suportada para crictl: $(uname -m)" >&2; exit 1 ;;
+esac
+curl -fsSLo /tmp/crictl.tgz https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/crictl-v1.37.0-linux-${CRICTL_ARCH}.tar.gz
 tar -xzf /tmp/crictl.tgz -C /tmp crictl
 docker cp /tmp/crictl k3d-dpop-lab-server-0:/tmp/crictl
 NODE_IMAGE_ID="$(docker exec k3d-dpop-lab-server-0 /tmp/crictl --runtime-endpoint unix:///run/k3s/containerd/containerd.sock inspecti -o json backend-ci-local:73 | jq -r '.status.id')"
