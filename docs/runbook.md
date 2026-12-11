@@ -98,16 +98,79 @@ set -euo pipefail
 - [ ] **(d) Go/no-go de TLS, DPoP e relógio (NTP).** Aborte o rollout antes de (e) se qualquer um falhar.
 
   ```bash
-  # TLS — mesmo critério de §TLS / HTTPS, passo 6 (e o curl de §DPoP → Evidências):
-  # Verify return code 0 (ok), tls_verify=0, -checkend 604800 == 0
-  timedatectl show --property=NTPSynchronized --value     # yes
-  timedatectl timesync-status | grep -i '^[[:space:]]*Offset:'   # |offset| pequeno; documente
-  k3s kubectl -n simplimei exec deploy/backend -- date -u # compare com `date -u` do host
-  curl -sS -o /dev/null -w '%{http_code} ssl_verify_result=%{ssl_verify_result}\n' \
-    --cacert '<root-ca>' "https://<HOST>/api/health"    # 200 ssl_verify_result=0
+  # /api/health = ingress/TLS/liveness estática; /api/health/db = probe de DB.
+
+  # 1) NTP sincronizado: assert exato após trim (fail-closed).
+  NTP_SYNC="$(timedatectl show --property=NTPSynchronized --value)" || exit 1
+  NTP_SYNC="${NTP_SYNC#"${NTP_SYNC%%[![:space:]]*}"}"
+  NTP_SYNC="${NTP_SYNC%"${NTP_SYNC##*[![:space:]]}"}"
+  [ "$NTP_SYNC" = "yes" ] || { echo "erro: NTPSynchronized='$NTP_SYNC' (exigido yes)" >&2; exit 1; }
+
+  # 2) Offset em µs, inteiro e limitado a ±1000000 (fail-closed).
+  is_signed_integer() {
+    case "$1" in
+      -[0-9]*) case "${1#-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+      [0-9]*) case "$1" in *[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+      *) return 1 ;;
+    esac
+  }
+  is_decimal_seconds() {
+    case "$1" in
+      -*) _v="${1#-}" ;;
+      *) _v="$1" ;;
+    esac
+    case "$_v" in
+      *.*)
+        _i="${_v%%.*}"; _f="${_v#*.}"
+        case "$_i" in ''|*[!0-9]*) return 1 ;; esac
+        case "$_f" in ''|*[!0-9]*) return 1 ;; esac
+        ;;
+      *)
+        case "$_v" in ''|*[!0-9]*) return 1 ;; esac
+        ;;
+    esac
+    return 0
+  }
+
+  OFFSET_US=""
+  PRIMARY_OFFSET="$(timedatectl show-timesync --property=OffsetUSec --value 2>/dev/null)" || PRIMARY_OFFSET=""
+  if is_signed_integer "$PRIMARY_OFFSET"; then
+    OFFSET_US="$PRIMARY_OFFSET"
+  else
+    # Fallback: chronyc tracking (offset em segundos, float/negativo). Extrai o
+    # token, valida o formato ANTES de converter e só então converte para µs.
+    CHRONY_OFFSET="$(LC_ALL=C chronyc tracking 2>/dev/null | awk '
+      /^[[:space:]]*(System time|Last offset)[[:space:]]*:/ {
+        for (i = 1; i <= NF; i++) { if ($i ~ /^[+-]?[0-9]+(\.[0-9]+)?$/) { print $i; exit } }
+      }')" || CHRONY_OFFSET=""
+    CHRONY_OFFSET="${CHRONY_OFFSET#+}"
+    if is_decimal_seconds "$CHRONY_OFFSET"; then
+      OFFSET_US="$(printf '%s\n' "$CHRONY_OFFSET" | awk '{ printf "%d\n", $1 * 1000000 }')"
+      case "$OFFSET_US" in ''|-|*[!0-9-]*) OFFSET_US="" ;; esac
+    fi
+  fi
+  is_signed_integer "$OFFSET_US" || { echo 'erro: offset de relógio indisponível/inválido (timedatectl e chronyc)' >&2; exit 1; }
+  { [ "$OFFSET_US" -ge -1000000 ] && [ "$OFFSET_US" -le 1000000 ]; } || { echo "erro: offset ${OFFSET_US}µs fora de ±1000000" >&2; exit 1; }
+
+  # 3) Sandwich de relógio host→pod: sanidade (mesmo nó compartilha o kernel),
+  #    não é prova de NTP. Cada captura é checada e digit-guarded antes da conta.
+  T0="$(date -u +%s)" || exit 1
+  case "$T0" in ''|*[!0-9]*) echo 'erro: T0 inválido' >&2; exit 1 ;; esac
+  TPOD="$(k3s kubectl -n simplimei exec deploy/backend -- date -u +%s)" || exit 1
+  case "$TPOD" in ''|*[!0-9]*) echo 'erro: TPOD inválido' >&2; exit 1 ;; esac
+  T1="$(date -u +%s)" || exit 1
+  case "$T1" in ''|*[!0-9]*) echo 'erro: T1 inválido' >&2; exit 1 ;; esac
+  { [ "$TPOD" -ge $((T0 - 2)) ] && [ "$TPOD" -le $((T1 + 2)) ]; } || { echo "erro: relógio do pod fora de [T0-2,T1+2] (T0=$T0 TPOD=$TPOD T1=$T1)" >&2; exit 1; }
+
+  # 4) TLS + endpoints: compara o par exato "http_code ssl_verify_result".
+  HEALTH_OUT="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health")" || exit 1
+  [ "$HEALTH_OUT" = "200 0" ] || { echo "erro: /api/health (ingress/TLS/liveness estática)='$HEALTH_OUT' (exigido '200 0')" >&2; exit 1; }
+  HEALTH_DB_OUT="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health/db")" || exit 1
+  [ "$HEALTH_DB_OUT" = "200 0" ] || { echo "erro: /api/health/db (probe de DB)='$HEALTH_DB_OUT' (exigido '200 0')" >&2; exit 1; }
+  printf 'NTPSynchronized=%s offset=%sµs health=%s db=%s\n' "$NTP_SYNC" "$OFFSET_US" "$HEALTH_OUT" "$HEALTH_DB_OUT"
   ```
 
-  DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou.
+  DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou. O sandwich `date` host→pod é apenas **sanidade** (no single-node o pod compartilha o relógio do kernel do host); ele **não** prova sincronização NTP — a prova é `NTPSynchronized=yes` e o offset dentro de ±1 s.
 
 - [ ] **(d2) Capturar o token canário do usuário dedicado, antes do scale-to-0.** Faça o login DPoP real do usuário de smoke e guarde o token **somente em memória** e a chave privada apenas em arquivo temporário `0600` fora do Git. Este token será rejeitado pela V10 em (k). O canário reusa o helper de prova do smoke (`scripts/dpop-proof-raw.mjs`, §DPoP (I21)) apenas no caminho ensaiado em (b); não substitui a matriz de smoke.
 
