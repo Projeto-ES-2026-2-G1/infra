@@ -138,6 +138,11 @@ set -euo pipefail
     # $1 = valor com unidade (ex.: -77.375ms, 1.000001s, -1000000us)
     local gate_d_val="${1:-}" gate_d_sign gate_d_int gate_d_frac gate_d_unit
     local gate_d_factor gate_d_pow gate_d_i gate_d_fi gate_d_total
+    # format_timespan(0) do systemd renderiza "0" (sem unidade): aceita apenas
+    # 0/-0/+0 como zero exato; qualquer outro formato sem unidade segue inválido.
+    case "$gate_d_val" in
+      0|-0|+0) gate_d_offset_us=0; return 0 ;;
+    esac
     if [[ ! "$gate_d_val" =~ ^(-?)([0-9]+)(\.([0-9]+))?(us|µs|ms|s|min)$ ]]; then
       return 1
     fi
@@ -206,7 +211,7 @@ set -euo pipefail
   [ "$gate_d_health_db_out" = "200 0" ] || { echo "erro: /api/health/db (probe de DB)='$gate_d_health_db_out' (exigido '200 0')" >&2; exit 1; }
   printf 'NTPSynchronized=%s offset=%sµs health=%s db=%s\n' "$gate_d_ntp_sync" "$gate_d_offset_us" "$gate_d_health_out" "$gate_d_health_db_out"
 
-  unset -f is_signed_integer is_decimal_seconds gate_d_unit_to_us gate_d_parse_offset 2>/dev/null || true
+  unset -f is_signed_integer gate_d_unit_to_us gate_d_parse_offset 2>/dev/null || true
   unset gate_d_ntp_sync gate_d_timesync_raw gate_d_offset_value gate_d_chrony_raw gate_d_chrony_value gate_d_offset_us gate_d_t0 gate_d_tpod gate_d_t1 gate_d_health_out gate_d_health_db_out 2>/dev/null || true
   ```
 
