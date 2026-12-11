@@ -7,7 +7,7 @@
 # backend (`scripts/dpop-proof.mjs`); o helper local só assina `htu` literal
 # com porta default explícita (`:443`), que o WHATWG URL remove.
 #
-# Requisitos: bash, curl, jq, node >= 18, acesso ao backend (logs) e à CA usada
+# Requisitos: bash, curl, jq, node >= 18, sha256sum ou shasum, acesso ao backend (logs) e à CA usada
 # pelo Ingress. Nunca use `-k`. Nenhum token/prova/senha é impresso.
 set -euo pipefail
 umask 077
@@ -30,6 +30,17 @@ EOF
 
 die() { printf '[smoke] erro: %s\n' "$*" >&2; exit 2; }
 need() { command -v "$1" >/dev/null 2>&1 || die "comando não encontrado: $1"; }
+sha256_of() {
+  local raw
+  if command -v sha256sum >/dev/null 2>&1; then
+    raw="$(sha256sum -- "$1")" || die "falha ao calcular sha256 de: $1"
+  elif command -v shasum >/dev/null 2>&1; then
+    raw="$(shasum -a 256 "$1")" || die "falha ao calcular sha256 de: $1"
+  else
+    die "comando não encontrado: sha256sum nem shasum (instale um dos dois)"
+  fi
+  printf '%s\n' "${raw%% *}"
+}
 
 SMOKE_ENV="${SMOKE_ENV:-}"
 BASE_URL="${BASE_URL:-}"
@@ -61,7 +72,8 @@ fi
 
 need curl
 need jq
-need sha256sum
+command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || \
+  die "comando não encontrado: sha256sum nem shasum (instale um dos dois)"
 if [ "$NODE_BIN" = "node" ]; then need node; fi
 if [ "$SMOKE_REGISTER" = "1" ]; then need openssl; need od; fi
 
@@ -280,9 +292,10 @@ do_diagnostic() {
 DIAG_OBSERVED=()
 
 printf '[smoke] env=%s base=%s direct=%s\n' "$SMOKE_ENV" "$PUBLIC_ORIGIN" "$SMOKE_DIRECT_URL"
+PROOF_SCRIPT_SHA256="$(sha256_of "$DPOP_PROOF_SCRIPT")" || die "falha ao calcular sha256 de $DPOP_PROOF_SCRIPT"
+RAW_HELPER_SHA256="$(sha256_of "$RAW_PROOF_SCRIPT")" || die "falha ao calcular sha256 de $RAW_PROOF_SCRIPT"
 printf '[smoke] proof_script_sha256=%s raw_helper_sha256=%s\n' \
-  "$(sha256sum "$DPOP_PROOF_SCRIPT" | cut -d' ' -f1)" \
-  "$(sha256sum "$RAW_PROOF_SCRIPT" | cut -d' ' -f1)"
+  "$PROOF_SCRIPT_SHA256" "$RAW_HELPER_SHA256"
 
 # 0 — preflight TLS/ingress.
 do_case 0 "health pelo ingress" 200 "" GET "$PUBLIC_ORIGIN/api/health" "" "" ""
