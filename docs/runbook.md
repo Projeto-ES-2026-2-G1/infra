@@ -455,8 +455,13 @@ set -euo pipefail
   Antes de classificar o estado, exija **lista vazia** (nenhuma migração/DML de V9/V10/V11 em andamento — `access_tokens`, `bank_accounts`, `devices`, `dpop_proof_jtis`):
 
   ```bash
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';"
+  INFLIGHT="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';")" || { echo 'erro: consulta de sessões em andamento falhou' >&2; exit 1; }
+  [ -z "$INFLIGHT" ] || printf 'sessões em andamento:\n%s\n' "$INFLIGHT" >&2
+  case "$(printf '%s' "$INFLIGHT" | tr -d '[:space:]')" in
+    '') : ;;
+    *) echo 'erro: há migração/DML de V9/V10/V11 em andamento — espere terminar e repita o gate (j)' >&2; exit 1 ;;
+  esac
   ```
 
   Schema (nomes exatos das migrations V9/V10/V11, todas obrigatórias no artefato de promoção `BACKEND_COMMIT` — se alguma faltar, o gate (j) já terá falhado; este bloco só lista os nomes a conferir):
