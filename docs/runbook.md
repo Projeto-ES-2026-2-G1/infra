@@ -292,10 +292,14 @@ set -euo pipefail
     || { echo 'erro: host ou caminho remoto vazio em BACKUP_REMOTE' >&2; exit 1; }
   sudo BACKUP_PREFIX=pre-dpop-v10 BACKUP_DIR=/var/backups/simplimei-postgres \
     BACKUP_REMOTE="$BACKUP_REMOTE" scripts/backup-postgres.sh || exit 1
-  DUMP="$(ls -1t /var/backups/simplimei-postgres/pre-dpop-v10-*.sql | head -n1)"
+  DUMP="$(ls -1t /var/backups/simplimei-postgres/pre-dpop-v10-*.sql 2>/dev/null | head -n1 || true)"
   [ -f "$DUMP" ] || { echo "erro: dump não encontrado (DUMP='$DUMP')" >&2; exit 1; }
   LOCAL_RAW="$(sha256sum -- "$DUMP")" || { echo 'erro: sha256sum local falhou' >&2; exit 1; }
   LOCAL_SHA="${LOCAL_RAW%% *}"
+  case "$LOCAL_SHA" in
+    ''|*[!0-9a-f]*) echo "erro: hash local inválido (não é 64 lowerhex): '$LOCAL_SHA'" >&2; exit 1 ;;
+  esac
+  [ "${#LOCAL_SHA}" -eq 64 ] || { echo "erro: hash local inválido (não tem 64 hex): '$LOCAL_SHA'" >&2; exit 1; }
   printf '%s  %s\n' "$LOCAL_SHA" "$DUMP" | tee "$DUMP.sha256" >/dev/null \
     || { echo 'erro: gravação do sidecar .sha256 falhou' >&2; exit 1; }
   REMOTE_FILE="$REMOTE_PATH/$(basename -- "$DUMP")"
@@ -304,17 +308,15 @@ set -euo pipefail
   REMOTE_SHA="${REMOTE_RAW%% *}"
   printf 'host:   %s\nremoto: %s:%s\nlocal:  %s\nremoto: %s\n' \
     "$DUMP" "$REMOTE_HOST" "$REMOTE_FILE" "$LOCAL_SHA" "$REMOTE_SHA"
-  for h in "$LOCAL_SHA" "$REMOTE_SHA"; do
-    case "$h" in
-      ''|*[!0-9a-f]*) echo "erro: hash inválido (não é 64 lowerhex): '$h'" >&2; exit 1 ;;
-    esac
-    [ "${#h}" -eq 64 ] || { echo "erro: hash inválido (não tem 64 hex): '$h'" >&2; exit 1; }
-  done
+  case "$REMOTE_SHA" in
+    ''|*[!0-9a-f]*) echo "erro: hash off-host inválido (não é 64 lowerhex): '$REMOTE_SHA'" >&2; exit 1 ;;
+  esac
+  [ "${#REMOTE_SHA}" -eq 64 ] || { echo "erro: hash off-host inválido (não tem 64 hex): '$REMOTE_SHA'" >&2; exit 1; }
   [ "$LOCAL_SHA" = "$REMOTE_SHA" ] || { echo 'erro: sha256 local e off-host divergem' >&2; exit 1; }
   printf 'sha256 local == off-host: %s\n' "$LOCAL_SHA"
   ```
 
-  O comando remoto assume `sha256sum` GNU no host de destino e caminho sem espaços/aspas; ajuste o `ssh`/ferramenta se o off-host não for GNU.
+  O comando remoto assume `sha256sum` GNU no host de destino e caminho sem espaços/aspas; ajuste o `ssh`/ferramenta se o off-host não for GNU. A separação de `BACKUP_REMOTE` assume `user@host:/caminho` sem `user:senha` e com hostname/alias (ou IPv4); literais IPv6 entre colchetes, como `user@[2001:db8::1]:/backups`, **não** são suportados pela separação — use um alias `Host` no `ssh_config`.
 
   Faça um **restore real cronometrado** do dump em um banco **isolado/descartável** (sem tráfego) e registre a duração. `scripts/restore-postgres.sh` mira **produção** e não serve para este ensaio; use `psql` direto num banco scratch, com transação única e `ON_ERROR_STOP`:
 
@@ -455,6 +457,7 @@ set -euo pipefail
   Antes de classificar o estado, exija **lista vazia** (nenhuma migração/DML de V9/V10/V11 em andamento — `access_tokens`, `bank_accounts`, `devices`, `dpop_proof_jtis`):
 
   ```bash
+  : "${PGUSER:?defina no gate (e)}"
   INFLIGHT="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
     "SELECT pid, state, query FROM pg_stat_activity WHERE datname='projeto_es' AND pid <> pg_backend_pid() AND state <> 'idle' AND (query ILIKE '%access_tokens%' OR query ILIKE '%bank_accounts%' OR query ILIKE '%devices%' OR query ILIKE '%dpop_proof_jtis%') AND query !~* 'pg_constraint|information_schema|pg_indexes|pg_stat_activity';")" || { echo 'erro: consulta de sessões em andamento falhou' >&2; exit 1; }
   [ -z "$INFLIGHT" ] || printf 'sessões em andamento:\n%s\n' "$INFLIGHT" >&2
@@ -462,11 +465,15 @@ set -euo pipefail
     '') : ;;
     *) echo 'erro: há migração/DML de V9/V10/V11 em andamento — espere terminar e repita o gate (j)' >&2; exit 1 ;;
   esac
+  unset INFLIGHT
   ```
+
+  A checagem não é atômica (TOCTOU): um writer ou sessão de operador pode conectar entre este assert e as consultas de schema/canário abaixo — a lista vazia reflete o snapshot desta consulta; reconfirme-a imediatamente antes do canário.
 
   Schema **asserido** (nomes exatos das migrations V9/V10/V11, todas obrigatórias no artefato de promoção `BACKEND_COMMIT` — se alguma faltar, o gate (j) já terá falhado). As consultas imprimem a saída observada como evidência e, em seguida, cada linha esperada é conferida com igualdade exata (`grep -qxF`); qualquer linha ausente incrementa o contador e o bloco termina com `exit 1`. Linhas **extras** nas consultas (PKs, `*_token_hash_key`, FKs para `users`) são esperadas e não são divergência:
 
   ```bash
+  : "${PGUSER:?defina no gate (e)}"
   SCHEMA_MISSING=0
   check_schema() {  # $1=título, $2=saída observada, $3=linhas exatas esperadas
     local titulo="$1" saida="$2" esperadas="$3" linha
@@ -519,6 +526,9 @@ idx_access_tokens_user_id'
   check_schema 'saldos de bank_accounts' "$Q5" 'current_balance|numeric
 initial_balance|numeric'
   [ "$SCHEMA_MISSING" -eq 0 ] || { echo "erro: schema divergente — $SCHEMA_MISSING linha(s) esperada(s) ausente(s)" >&2; exit 1; }
+
+  unset -f check_schema 2>/dev/null || true
+  unset SCHEMA_MISSING Q1 Q2 Q3 Q4 Q5 2>/dev/null || true
   ```
 
   Ausência de uma linha esperada = schema fora do esperado: pare e siga §Política de falha (forward-only).
@@ -742,7 +752,7 @@ neste smoke.
   install -m 0755 "$K3D_TMP" "$HOME/.local/bin/k3d" || { rm -f "$K3D_TMP"; echo 'erro: instalação do k3d falhou' >&2; exit 1; }
   rm -f "$K3D_TMP"
   export PATH="$HOME/.local/bin:$PATH"
-  k3d version
+  k3d version || exit 1
   ```
 - Checkout limpo do backend em `origin/dev` (o checkout de trabalho pode estar
   em outra branch sem DPoP). Registre o SHA testado.
