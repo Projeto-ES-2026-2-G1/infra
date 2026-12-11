@@ -720,19 +720,30 @@ printf 'probe TLS: OK\n'
    compare com o config digest do Docker, que pode ser outro formato:
 
 ```bash
+CRICTL_VERSION="v1.37.0"
 case "$(uname -m)" in
-  x86_64) CRICTL_ARCH=amd64 ;;
-  aarch64|arm64) CRICTL_ARCH=arm64 ;;
+  x86_64) CRICTL_ARCH=amd64; CRICTL_SHA256=67c983ee8a6bbce73d39a186e633c5fe4f8a70e62171ac3bd92a9c1b2c601670 ;;
+  aarch64|arm64) CRICTL_ARCH=arm64; CRICTL_SHA256=c9dfdf9ebc353a0027c88622206a5e90ee6f0e78cfabf1a9ef4dc575298fd555 ;;
   *) echo "erro: arquitetura não suportada para crictl: $(uname -m)" >&2; exit 1 ;;
 esac
-curl -fsSLo /tmp/crictl.tgz https://github.com/kubernetes-sigs/cri-tools/releases/download/v1.37.0/crictl-v1.37.0-linux-${CRICTL_ARCH}.tar.gz
-tar -xzf /tmp/crictl.tgz -C /tmp crictl
+CRICTL_TGZ="/tmp/crictl.tgz"
+curl -fsSLo "$CRICTL_TGZ" "https://github.com/kubernetes-sigs/cri-tools/releases/download/${CRICTL_VERSION}/crictl-${CRICTL_VERSION}-linux-${CRICTL_ARCH}.tar.gz" || exit 1
+[ -s "$CRICTL_TGZ" ] || { echo 'erro: download do crictl vazio' >&2; exit 1; }
+# O hash esperado precisa ser 64 hex; aborta antes de confiar no sha256sum -c.
+case "$CRICTL_SHA256" in
+  ''|*[!0-9a-f]*) echo 'erro: hash esperado não é hexadecimal' >&2; exit 1 ;;
+esac
+[ "${#CRICTL_SHA256}" -eq 64 ] || { echo 'erro: hash esperado não tem 64 hex' >&2; exit 1; }
+printf '%s  %s\n' "$CRICTL_SHA256" "$CRICTL_TGZ" | sha256sum -c - || { echo 'erro: sha256 do crictl não confere' >&2; exit 1; }
+tar -xzf "$CRICTL_TGZ" -C /tmp crictl
 docker cp /tmp/crictl k3d-dpop-lab-server-0:/tmp/crictl
 NODE_IMAGE_ID="$(docker exec k3d-dpop-lab-server-0 /tmp/crictl --runtime-endpoint unix:///run/k3s/containerd/containerd.sock inspecti -o json backend-ci-local:73 | jq -r '.status.id')"
 POD_IMAGE_ID="$(kubectl -n simplimei get pod -l app=backend -o jsonpath='{.items[0].status.containerStatuses[0].imageID}' | sed 's/^.*@//')"
 printf 'node=%s pod=%s\n' "$NODE_IMAGE_ID" "$POD_IMAGE_ID"
 [ "$NODE_IMAGE_ID" = "$POD_IMAGE_ID" ]
 ```
+
+Os hashes acima são os `sha256` oficiais da release `v1.37.0` (`.sha256` por arquitetura, verificados na implementação): o binário é validado **antes** de extrair/copiar, então um download adulterado falha em `sha256sum -c` e nunca chega ao `tar`/`docker cp`. Ao subir a versão do `crictl`, atualize `CRICTL_VERSION`, a URL e os dois hashes juntos.
 
 Em produção (#55/#56), instale `crictl` no host/VM e use o mesmo endpoint
 `unix:///run/k3s/containerd/containerd.sock` (com `sudo` se o socket exigir).
