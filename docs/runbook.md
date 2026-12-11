@@ -279,12 +279,42 @@ set -euo pipefail
 - [ ] **(f) Backup final com prefixo preservado, sha256 off-host e restore isolado cronometrado.** Use um prefixo dedicado (não entra na rotação dos backups agendados `backup-projeto_es-*`) e confirme o mesmo sha256 no host e no destino off-host.
 
   ```bash
+  BACKUP_REMOTE='user@host:/caminho/backups'   # operador substitui (sem <>)
+  case "$BACKUP_REMOTE" in
+    ''|*'<'*|*'>'*) echo 'erro: BACKUP_REMOTE vazio ou com placeholder <>' >&2; exit 1 ;;
+    *:*) : ;;
+    *) echo 'erro: BACKUP_REMOTE sem ":" (formato user@host:/caminho)' >&2; exit 1 ;;
+  esac
+  REMOTE_HOST="${BACKUP_REMOTE%%:*}"
+  REMOTE_PATH="${BACKUP_REMOTE#*:}"
+  REMOTE_PATH="${REMOTE_PATH%/}"
+  [ -n "$REMOTE_HOST" ] && [ -n "$REMOTE_PATH" ] \
+    || { echo 'erro: host ou caminho remoto vazio em BACKUP_REMOTE' >&2; exit 1; }
   sudo BACKUP_PREFIX=pre-dpop-v10 BACKUP_DIR=/var/backups/simplimei-postgres \
-    BACKUP_REMOTE='<user@host:/caminho/backups>' scripts/backup-postgres.sh
+    BACKUP_REMOTE="$BACKUP_REMOTE" scripts/backup-postgres.sh || exit 1
   DUMP="$(ls -1t /var/backups/simplimei-postgres/pre-dpop-v10-*.sql | head -n1)"
-  sha256sum "$DUMP" | tee "$DUMP.sha256"
-  ssh '<off-host>' sha256sum "<caminho-remoto>/$(basename "$DUMP")"   # mesmo sha256 do host
+  [ -f "$DUMP" ] || { echo "erro: dump não encontrado (DUMP='$DUMP')" >&2; exit 1; }
+  LOCAL_RAW="$(sha256sum -- "$DUMP")" || { echo 'erro: sha256sum local falhou' >&2; exit 1; }
+  LOCAL_SHA="${LOCAL_RAW%% *}"
+  printf '%s  %s\n' "$LOCAL_SHA" "$DUMP" | tee "$DUMP.sha256" >/dev/null \
+    || { echo 'erro: gravação do sidecar .sha256 falhou' >&2; exit 1; }
+  REMOTE_FILE="$REMOTE_PATH/$(basename -- "$DUMP")"
+  REMOTE_RAW="$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$REMOTE_HOST" sha256sum -- "$REMOTE_FILE")" \
+    || { echo "erro: sha256sum off-host falhou ($REMOTE_HOST:$REMOTE_FILE)" >&2; exit 1; }
+  REMOTE_SHA="${REMOTE_RAW%% *}"
+  printf 'host:   %s\nremoto: %s:%s\nlocal:  %s\nremoto: %s\n' \
+    "$DUMP" "$REMOTE_HOST" "$REMOTE_FILE" "$LOCAL_SHA" "$REMOTE_SHA"
+  for h in "$LOCAL_SHA" "$REMOTE_SHA"; do
+    case "$h" in
+      ''|*[!0-9a-f]*) echo "erro: hash inválido (não é 64 lowerhex): '$h'" >&2; exit 1 ;;
+    esac
+    [ "${#h}" -eq 64 ] || { echo "erro: hash inválido (não tem 64 hex): '$h'" >&2; exit 1; }
+  done
+  [ "$LOCAL_SHA" = "$REMOTE_SHA" ] || { echo 'erro: sha256 local e off-host divergem' >&2; exit 1; }
+  printf 'sha256 local == off-host: %s\n' "$LOCAL_SHA"
   ```
+
+  O comando remoto assume `sha256sum` GNU no host de destino e caminho sem espaços/aspas; ajuste o `ssh`/ferramenta se o off-host não for GNU.
 
   Faça um **restore real cronometrado** do dump em um banco **isolado/descartável** (sem tráfego) e registre a duração. `scripts/restore-postgres.sh` mira **produção** e não serve para este ensaio; use `psql` direto num banco scratch, com transação única e `ON_ERROR_STOP`:
 
