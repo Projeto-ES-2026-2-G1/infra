@@ -637,8 +637,43 @@ neste smoke.
 ### Pré-requisitos
 
 - `curl`, `jq`, `node` >= 18, `openssl`, `timeout`, `k3d` v5.9.0, `kubectl` e Docker.
-  Instalação do k3d em `~/.local/bin`:
-  `curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | TAG=v5.9.0 K3D_INSTALL_DIR="$HOME/.local/bin" USE_SUDO=false bash`.
+  Instalação do k3d em `~/.local/bin` por download do binário da release, com
+  `sha256` pinado por arquitetura e verificado **antes** de instalar (não use o
+  `install.sh` de `main`):
+
+  ```bash
+  K3D_VERSION="v5.9.0"
+  case "$(uname -s)/$(uname -m)" in
+    Linux/x86_64|Linux/amd64) K3D_ASSET=k3d-linux-amd64; K3D_SHA256=06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0 ;;
+    Linux/aarch64|Linux/arm64) K3D_ASSET=k3d-linux-arm64; K3D_SHA256=03cde5cf23e6e8e67de5a039ecf26e5b85aca82fba3e5d13dadf904cd218a250 ;;
+    Darwin/x86_64|Darwin/amd64) K3D_ASSET=k3d-darwin-amd64; K3D_SHA256=b4aabc37534f95b9c764e7823f2df923f50d57600837aa60a06266cce47db732 ;;
+    Darwin/arm64) K3D_ASSET=k3d-darwin-arm64; K3D_SHA256=fe106541d5d0a3f18debcd4d432a16f8c0ce3e6ddc06f8fbb6f696a122313e00 ;;
+    *) echo "erro: SO/arquitetura não suportados para k3d: $(uname -s)/$(uname -m)" >&2; exit 1 ;;
+  esac
+  mkdir -p "$HOME/.local/bin" || exit 1
+  K3D_TMP="$(mktemp)" || exit 1
+  curl -fsSL --proto '=https' -o "$K3D_TMP" \
+    "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/${K3D_ASSET}" \
+    || { rm -f "$K3D_TMP"; echo 'erro: download do k3d falhou' >&2; exit 1; }
+  [ -s "$K3D_TMP" ] || { rm -f "$K3D_TMP"; echo 'erro: download do k3d vazio' >&2; exit 1; }
+  case "$K3D_SHA256" in
+    ''|*[!0-9a-f]*) rm -f "$K3D_TMP"; echo 'erro: hash do k3d não é hexadecimal' >&2; exit 1 ;;
+  esac
+  [ "${#K3D_SHA256}" -eq 64 ] || { rm -f "$K3D_TMP"; echo 'erro: hash do k3d não tem 64 hex' >&2; exit 1; }
+  if command -v sha256sum >/dev/null 2>&1; then
+    K3D_RAW="$(sha256sum -- "$K3D_TMP")" || { rm -f "$K3D_TMP"; echo 'erro: sha256sum do k3d falhou' >&2; exit 1; }
+  elif command -v shasum >/dev/null 2>&1; then
+    K3D_RAW="$(shasum -a 256 "$K3D_TMP")" || { rm -f "$K3D_TMP"; echo 'erro: shasum do k3d falhou' >&2; exit 1; }
+  else
+    rm -f "$K3D_TMP"; echo 'erro: nem sha256sum nem shasum disponíveis' >&2; exit 1
+  fi
+  K3D_HASH="${K3D_RAW%% *}"
+  [ "$K3D_HASH" = "$K3D_SHA256" ] || { rm -f "$K3D_TMP"; echo "erro: sha256 do k3d não confere ($K3D_HASH != $K3D_SHA256)" >&2; exit 1; }
+  install -m 0755 "$K3D_TMP" "$HOME/.local/bin/k3d" || { rm -f "$K3D_TMP"; echo 'erro: instalação do k3d falhou' >&2; exit 1; }
+  rm -f "$K3D_TMP"
+  export PATH="$HOME/.local/bin:$PATH"
+  k3d version
+  ```
 - Checkout limpo do backend em `origin/dev` (o checkout de trabalho pode estar
   em outra branch sem DPoP). Registre o SHA testado.
 - CA do ambiente para `--cacert`. **Nunca** use `curl -k` como evidência.
