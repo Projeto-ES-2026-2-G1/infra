@@ -87,6 +87,11 @@ set -euo pipefail
   kubectl -n simplimei exec statefulset/postgres -- psql -U projeto_es -d projeto_es -c \
     "SELECT installed_rank, version, checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;"
   # Registro consumido pelo gate (j): versão|success|checksum, na ordem de aplicação.
+  # A concatenação version||'|'||success||'|'||checksum renderiza success como
+  # "true"/"false" no PG16 (cast bool→text da concatenação), enquanto a coluna
+  # booleana isolada aparece como "t"/"f" no psql. Por isso o awk abaixo espera
+  # "true" (reproduzido em PG 16.15/16.16: 9|true|123) — não trocar por "t" nem
+  # envolver em CASE.
   FLYWAY_ENSAIO="$(kubectl -n simplimei exec statefulset/postgres -- psql -U projeto_es -d projeto_es -tAc \
     "SELECT version||'|'||success||'|'||checksum FROM flyway_schema_history WHERE version IN ('9','10','11') ORDER BY installed_rank;")"
   printf '%s\n' "$FLYWAY_ENSAIO"
@@ -355,7 +360,8 @@ set -euo pipefail
   # Forma exata independente do ensaio: exatamente 3 linhas, em ordem
   # 9|true|checksum, 10|true|checksum, 11|true|checksum (checksum pode ser
   # negativo — apenas não-vazio). Sem isto, ensaio e produção vazios
-  # passariam na igualdade abaixo.
+  # passariam na igualdade abaixo. O "true" vem do cast bool→text da
+  # concatenação no PG16 (coluna booleana isolada sairia "t"); ver gate (b).
   if [ -z "$FLYWAY_ATUAL" ]; then
     echo 'erro: Flyway vazio — esperadas exatamente 3 linhas (9|true|checksum, 10|true|checksum, 11|true|checksum)' >&2
     exit 1
