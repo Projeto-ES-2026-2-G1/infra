@@ -464,29 +464,64 @@ set -euo pipefail
   esac
   ```
 
-  Schema (nomes exatos das migrations V9/V10/V11, todas obrigatórias no artefato de promoção `BACKEND_COMMIT` — se alguma faltar, o gate (j) já terá falhado; este bloco só lista os nomes a conferir):
+  Schema **asserido** (nomes exatos das migrations V9/V10/V11, todas obrigatórias no artefato de promoção `BACKEND_COMMIT` — se alguma faltar, o gate (j) já terá falhado). As consultas imprimem a saída observada como evidência e, em seguida, cada linha esperada é conferida com igualdade exata (`grep -qxF`); qualquer linha ausente incrementa o contador e o bloco termina com `exit 1`. Linhas **extras** nas consultas (PKs, `*_token_hash_key`, FKs para `users`) são esperadas e não são divergência:
 
   ```bash
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT column_name, is_nullable, data_type FROM information_schema.columns WHERE table_name='access_tokens' AND column_name='device_id';"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='access_tokens'::regclass AND contype='f';"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT conname FROM pg_constraint WHERE conrelid IN ('devices'::regclass,'dpop_proof_jtis'::regclass) ORDER BY conname;"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT indexname FROM pg_indexes WHERE tablename IN ('devices','dpop_proof_jtis','access_tokens') ORDER BY indexname;"
-  k3s kubectl -n simplimei exec statefulset/postgres -- psql -U "$PGUSER" -d projeto_es -c \
-    "SELECT column_name, data_type FROM information_schema.columns WHERE table_name='bank_accounts' AND column_name IN ('current_balance','initial_balance') ORDER BY column_name;"
+  SCHEMA_MISSING=0
+  check_schema() {  # $1=título, $2=saída observada, $3=linhas exatas esperadas
+    local titulo="$1" saida="$2" esperadas="$3" linha
+    while IFS= read -r linha; do
+      [ -n "$linha" ] || continue
+      if ! grep -qxF -- "$linha" <<<"$saida"; then
+        echo "erro: schema sem linha esperada '$linha' ($titulo)" >&2
+        SCHEMA_MISSING=$((SCHEMA_MISSING + 1))
+      fi
+    done <<<"$esperadas"
+  }
+  Q1="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT column_name, is_nullable, data_type FROM information_schema.columns WHERE table_name='access_tokens' AND column_name='device_id';")" \
+    || { echo 'erro: consulta Q1 (device_id) falhou' >&2; exit 1; }
+  printf 'Q1:\n%s\n' "$Q1"
+  check_schema 'access_tokens.device_id' "$Q1" 'device_id|NO|uuid'
+  Q2="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='access_tokens'::regclass AND contype='f';")" \
+    || { echo 'erro: consulta Q2 (FKs de access_tokens) falhou' >&2; exit 1; }
+  printf 'Q2:\n%s\n' "$Q2"
+  check_schema 'FKs de access_tokens' "$Q2" 'access_tokens_device_id_fkey|FOREIGN KEY (device_id) REFERENCES devices(id) ON DELETE CASCADE
+access_tokens_user_id_fkey|FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE'
+  Q3="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT conname FROM pg_constraint WHERE conrelid IN ('devices'::regclass,'dpop_proof_jtis'::regclass) ORDER BY conname;")" \
+    || { echo 'erro: consulta Q3 (constraints) falhou' >&2; exit 1; }
+  printf 'Q3:\n%s\n' "$Q3"
+  check_schema 'constraints de devices/dpop_proof_jtis' "$Q3" 'devices_jkt_length
+devices_pkey
+devices_user_id_fkey
+devices_user_jkt_unique
+dpop_proof_jtis_pkey'
+  Q4="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT indexname FROM pg_indexes WHERE tablename IN ('devices','dpop_proof_jtis','access_tokens') ORDER BY indexname;")" \
+    || { echo 'erro: consulta Q4 (índices) falhou' >&2; exit 1; }
+  printf 'Q4:\n%s\n' "$Q4"
+  check_schema 'índices de devices/dpop_proof_jtis/access_tokens' "$Q4" 'access_tokens_pkey
+access_tokens_token_hash_key
+devices_last_seen_at_idx
+devices_pkey
+devices_user_jkt_unique
+dpop_proof_jtis_expires_at_idx
+dpop_proof_jtis_pkey
+idx_access_tokens_device_id
+idx_access_tokens_last_requested_at
+idx_access_tokens_user_id'
+  Q5="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
+    "SELECT column_name, data_type FROM information_schema.columns WHERE table_name='bank_accounts' AND column_name IN ('current_balance','initial_balance') ORDER BY column_name;")" \
+    || { echo 'erro: consulta Q5 (saldos) falhou' >&2; exit 1; }
+  printf 'Q5:\n%s\n' "$Q5"
+  check_schema 'saldos de bank_accounts' "$Q5" 'current_balance|numeric
+initial_balance|numeric'
+  [ "$SCHEMA_MISSING" -eq 0 ] || { echo "erro: schema divergente — $SCHEMA_MISSING linha(s) esperada(s) ausente(s)" >&2; exit 1; }
   ```
 
-  **Estes objetos DEVEM estar presentes.** As consultas sem `IN (...)` também trazem linhas adicionais — índices de PK/constraints e FKs para `users`, p.ex. `access_tokens_pkey`, `access_tokens_token_hash_key`, `access_tokens_user_id_fkey`, `devices_user_id_fkey` — que são **esperadas** e não indicam divergência:
-
-  - `access_tokens.device_id` com `is_nullable=NO`, `data_type=uuid`; FKs `access_tokens_device_id_fkey` (`REFERENCES devices(id) ON DELETE CASCADE`) e `access_tokens_user_id_fkey` (`REFERENCES users(id) ON DELETE CASCADE`).
-  - constraints: `devices_pkey`, `devices_user_id_fkey`, `devices_jkt_length`, `devices_user_jkt_unique`, `dpop_proof_jtis_pkey`.
-  - índices: `access_tokens_pkey`, `access_tokens_token_hash_key`, `idx_access_tokens_user_id`, `idx_access_tokens_last_requested_at`, `idx_access_tokens_device_id`, `devices_pkey`, `devices_last_seen_at_idx`, `devices_user_jkt_unique`, `dpop_proof_jtis_pkey`, `dpop_proof_jtis_expires_at_idx`.
-  - `bank_accounts.initial_balance` e `current_balance` com `data_type=numeric` (V11).
-
-  Ausência de um objeto esperado = schema fora do esperado: pare e siga §Política de falha (forward-only). Linhas extras nas consultas não são divergência.
+  Ausência de uma linha esperada = schema fora do esperado: pare e siga §Política de falha (forward-only).
 
 - [ ] **(k) Canário pré-V10 rejeitado + novo login DPoP funcionando.** Reapresente o token capturado em (d2) com o **esquema DPoP** e uma prova vinculada ao token (`ath`), e exija a rejeição no **lookup do token** — não apenas um 401. Um `Authorization: Bearer` retorna 401 no gate de esquema (`missing DPoP authorization`) sem nunca consultar o token, o que seria um falso positivo.
 
