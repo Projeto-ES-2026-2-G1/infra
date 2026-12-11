@@ -89,7 +89,7 @@ set -euo pipefail
   # Registro consumido pelo gate (j): versão|success|checksum, na ordem de aplicação.
   # A concatenação version||'|'||success||'|'||checksum renderiza success como
   # "true"/"false" no PG16 (cast bool→text da concatenação), enquanto a coluna
-  # booleana isolada aparece como "t"/"f" no psql. Por isso o awk abaixo espera
+  # booleana isolada aparece como "t"/"f" no psql. Por isso o awk do gate (j) espera
   # "true" (reproduzido em PG 16.15/16.16: 9|true|123) — não trocar por "t" nem
   # envolver em CASE.
   FLYWAY_ENSAIO="$(kubectl -n simplimei exec statefulset/postgres -- psql -U projeto_es -d projeto_es -tAc \
@@ -255,9 +255,9 @@ set -euo pipefail
 - [ ] **(e) Escalar o backend para 0 e confirmar que não há writers.** Espere a terminação e zero sessões de aplicação antes do backup final.
 
   ```bash
-  k3s kubectl -n simplimei scale deploy/backend --replicas=0
-  k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s
-  k3s kubectl -n simplimei get pods -l app=backend        # deve listar nenhum pod
+  k3s kubectl -n simplimei scale deploy/backend --replicas=0 || exit 1
+  k3s kubectl -n simplimei wait --for=delete pod -l app=backend --timeout=120s || exit 1
+  k3s kubectl -n simplimei get pods -l app=backend || exit 1   # deve listar nenhum pod
   PGUSER="$(k3s kubectl -n simplimei get secret simplimei-backend -o jsonpath='{.data.POSTGRES_USER}' | base64 -d)" || exit 1
   [ -n "$PGUSER" ] || { echo 'erro: PGUSER vazio' >&2; exit 1; }
   ACTIVE_SESSIONS="$(k3s kubectl -n simplimei exec statefulset/postgres -- psql -X -q -tA -v ON_ERROR_STOP=1 -U "$PGUSER" -d projeto_es -c \
@@ -269,7 +269,7 @@ set -euo pipefail
   printf 'sessões ativas: %s\n' "$ACTIVE_SESSIONS"
   ```
 
-  O resultado deve ser `0` (o valor observado é impresso como evidência): qualquer valor não-zero indica sessão ativa (aplicação ou operador) e o gate **aborta**. A SQL exclui três casos: `backend_type='client backend'` exclui o autovacuum (que tem `backend_type` próprio); `state <> 'idle'` descarta conexões ociosas; e `pid <> pg_backend_pid()` exclui a própria sessão do `psql` desta consulta (senão ela se contaria). `pg_dump` e sessões de operador aparecem como `client backend` ativos — aguarde terminarem antes do backup final.
+  O resultado deve ser `0` (o valor observado é impresso como evidência): qualquer valor não-zero indica sessão ativa (aplicação ou operador) e o gate **aborta**. A SQL exclui três casos: `backend_type='client backend'` exclui o autovacuum (que tem `backend_type` próprio); `state <> 'idle'` descarta conexões ociosas; e `pid <> pg_backend_pid()` exclui a própria sessão do `psql` desta consulta (senão ela se contaria). `pg_dump` e sessões de operador aparecem como `client backend` ativos — aguarde terminarem antes do backup final. Assim como no teste de `rollout undo` documentado em `docs/auto-remediation.md`, a checagem não é atômica (TOCTOU): um novo writer ou sessão de operador pode conectar entre o assert de zero e o backup do gate (f) — reconfirme o zero imediatamente antes do backup.
 
 - [ ] **(f) Backup final com prefixo preservado, sha256 off-host e restore isolado cronometrado.** Use um prefixo dedicado (não entra na rotação dos backups agendados `backup-projeto_es-*`) e confirme o mesmo sha256 no host e no destino off-host.
 
