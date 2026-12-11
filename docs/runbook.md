@@ -106,76 +106,111 @@ set -euo pipefail
   # /api/health = ingress/TLS/liveness estática; /api/health/db = probe de DB.
 
   # 1) NTP sincronizado: assert exato após trim (fail-closed).
-  NTP_SYNC="$(timedatectl show --property=NTPSynchronized --value)" || exit 1
-  NTP_SYNC="${NTP_SYNC#"${NTP_SYNC%%[![:space:]]*}"}"
-  NTP_SYNC="${NTP_SYNC%"${NTP_SYNC##*[![:space:]]}"}"
-  [ "$NTP_SYNC" = "yes" ] || { echo "erro: NTPSynchronized='$NTP_SYNC' (exigido yes)" >&2; exit 1; }
+  gate_d_ntp_sync="$(timedatectl show --property=NTPSynchronized --value)" || exit 1
+  gate_d_ntp_sync="${gate_d_ntp_sync#"${gate_d_ntp_sync%%[![:space:]]*}"}"
+  gate_d_ntp_sync="${gate_d_ntp_sync%"${gate_d_ntp_sync##*[![:space:]]}"}"
+  [ "$gate_d_ntp_sync" = "yes" ] || { echo "erro: NTPSynchronized='$gate_d_ntp_sync' (exigido yes)" >&2; exit 1; }
 
   # 2) Offset em µs, inteiro e limitado a ±1000000 (fail-closed).
+  #    Fonte primária: `timedatectl timesync-status` (no systemd 255 o
+  #    `timedatectl show-timesync --property=OffsetUSec` volta vazio/rc0).
+  #    Fallback: `chronyc tracking`, preferindo "Last offset" (com sinal) a
+  #    "System time" (magnitude). A conversão é aritmética inteira de string
+  #    (sem float/awk), com truncamento para zero.
   is_signed_integer() {
-    case "$1" in
-      -[0-9]*) case "${1#-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
-      [0-9]*) case "$1" in *[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+    local gate_d_v="${1:-}"
+    case "$gate_d_v" in
+      -[0-9]*) case "${gate_d_v#-}" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
+      [0-9]*) case "$gate_d_v" in *[!0-9]*) return 1 ;; *) return 0 ;; esac ;;
       *) return 1 ;;
     esac
   }
-  is_decimal_seconds() {
-    case "$1" in
-      -*) _v="${1#-}" ;;
-      *) _v="$1" ;;
+  gate_d_unit_to_us() {
+    case "${1:-}" in
+      us|µs) printf '1' ;;
+      ms) printf '1000' ;;
+      s) printf '1000000' ;;
+      min) printf '60000000' ;;
+      *) return 1 ;;
     esac
-    case "$_v" in
-      *.*)
-        _i="${_v%%.*}"; _f="${_v#*.}"
-        case "$_i" in ''|*[!0-9]*) return 1 ;; esac
-        case "$_f" in ''|*[!0-9]*) return 1 ;; esac
-        ;;
-      *)
-        case "$_v" in ''|*[!0-9]*) return 1 ;; esac
-        ;;
-    esac
+  }
+  gate_d_parse_offset() {
+    # $1 = valor com unidade (ex.: -77.375ms, 1.000001s, -1000000us)
+    local gate_d_val="${1:-}" gate_d_sign gate_d_int gate_d_frac gate_d_unit
+    local gate_d_factor gate_d_pow gate_d_i gate_d_fi gate_d_total
+    if [[ ! "$gate_d_val" =~ ^(-?)([0-9]+)(\.([0-9]+))?(us|µs|ms|s|min)$ ]]; then
+      return 1
+    fi
+    gate_d_sign="${BASH_REMATCH[1]}"
+    gate_d_int="${BASH_REMATCH[2]}"
+    gate_d_frac="${BASH_REMATCH[4]}"
+    gate_d_unit="${BASH_REMATCH[5]}"
+    [ "${#gate_d_int}" -le 9 ] || return 1
+    [ "${#gate_d_frac}" -le 9 ] || return 1
+    gate_d_factor="$(gate_d_unit_to_us "$gate_d_unit")" || return 1
+    gate_d_total=$(( 10#$gate_d_int * gate_d_factor ))
+    if [ -n "$gate_d_frac" ]; then
+      gate_d_pow=1; gate_d_i=0
+      while [ "$gate_d_i" -lt "${#gate_d_frac}" ]; do
+        gate_d_pow=$(( gate_d_pow * 10 )); gate_d_i=$(( gate_d_i + 1 ))
+      done
+      gate_d_fi=$(( 10#$gate_d_frac ))
+      gate_d_total=$(( gate_d_total + gate_d_fi * gate_d_factor / gate_d_pow ))
+    fi
+    [ "$gate_d_sign" = "-" ] && gate_d_total=$(( -gate_d_total ))
+    gate_d_offset_us="$gate_d_total"
     return 0
   }
 
-  OFFSET_US=""
-  PRIMARY_OFFSET="$(timedatectl show-timesync --property=OffsetUSec --value 2>/dev/null)" || PRIMARY_OFFSET=""
-  if is_signed_integer "$PRIMARY_OFFSET"; then
-    OFFSET_US="$PRIMARY_OFFSET"
-  else
-    # Fallback: chronyc tracking (offset em segundos, float/negativo). Extrai o
-    # token, valida o formato ANTES de converter e só então converte para µs.
-    CHRONY_OFFSET="$(LC_ALL=C chronyc tracking 2>/dev/null | awk '
-      /^[[:space:]]*(System time|Last offset)[[:space:]]*:/ {
-        for (i = 1; i <= NF; i++) { if ($i ~ /^[+-]?[0-9]+(\.[0-9]+)?$/) { print $i; exit } }
-      }')" || CHRONY_OFFSET=""
-    CHRONY_OFFSET="${CHRONY_OFFSET#+}"
-    if is_decimal_seconds "$CHRONY_OFFSET"; then
-      OFFSET_US="$(printf '%s\n' "$CHRONY_OFFSET" | awk '{ printf "%d\n", $1 * 1000000 }')"
-      case "$OFFSET_US" in ''|-|*[!0-9-]*) OFFSET_US="" ;; esac
-    fi
+  gate_d_offset_us=""
+  gate_d_timesync_raw="$(LC_ALL=C timedatectl timesync-status 2>/dev/null)" || gate_d_timesync_raw=""
+  if [ -n "$gate_d_timesync_raw" ]; then
+    gate_d_offset_value="$(printf '%s\n' "$gate_d_timesync_raw" | sed -n 's/^[[:space:]]*Offset:[[:space:]]*//p' | head -n 1 | sed 's/[[:space:]]*$//')"
+    # systemd prefixa offset positivo com "+" (ex.: "+316us"); normaliza para o
+    # token exigido ^-?[0-9]+(\.[0-9]+)?(us|µs|ms|s|min)$.
+    gate_d_offset_value="${gate_d_offset_value#+}"
+    if [ -n "$gate_d_offset_value" ] && gate_d_parse_offset "$gate_d_offset_value"; then :; else gate_d_offset_us=""; fi
   fi
-  is_signed_integer "$OFFSET_US" || { echo 'erro: offset de relógio indisponível/inválido (timedatectl e chronyc)' >&2; exit 1; }
-  { [ "$OFFSET_US" -ge -1000000 ] && [ "$OFFSET_US" -le 1000000 ]; } || { echo "erro: offset ${OFFSET_US}µs fora de ±1000000" >&2; exit 1; }
+  if [ -z "$gate_d_offset_us" ]; then
+    gate_d_chrony_raw="$(LC_ALL=C chronyc tracking 2>/dev/null)" || gate_d_chrony_raw=""
+    gate_d_chrony_value="$(printf '%s\n' "$gate_d_chrony_raw" | awk '
+      /^[[:space:]]*Last offset[[:space:]]*:/ {
+        for (i = 1; i <= NF; i++) { if ($i ~ /^[+-]?[0-9]+(\.[0-9]+)?$/) { print $i; exit } }
+      }')"
+    if [ -z "$gate_d_chrony_value" ]; then
+      gate_d_chrony_value="$(printf '%s\n' "$gate_d_chrony_raw" | awk '
+        /^[[:space:]]*System time[[:space:]]*:/ {
+          for (i = 1; i <= NF; i++) { if ($i ~ /^[+-]?[0-9]+(\.[0-9]+)?$/) { print $i; exit } }
+        }')"
+    fi
+    gate_d_chrony_value="${gate_d_chrony_value#+}"
+    if [ -n "$gate_d_chrony_value" ] && gate_d_parse_offset "${gate_d_chrony_value}s"; then :; else gate_d_offset_us=""; fi
+  fi
+  is_signed_integer "$gate_d_offset_us" || { echo 'erro: offset de relógio indisponível/inválido (timedatectl timesync-status e chronyc)' >&2; exit 1; }
+  { [ "$gate_d_offset_us" -ge -1000000 ] && [ "$gate_d_offset_us" -le 1000000 ]; } || { echo "erro: offset ${gate_d_offset_us}µs fora de ±1000000" >&2; exit 1; }
 
   # 3) Sandwich de relógio host→pod: sanidade (mesmo nó compartilha o kernel),
   #    não é prova de NTP. Cada captura é checada e digit-guarded antes da conta.
-  T0="$(date -u +%s)" || exit 1
-  case "$T0" in ''|*[!0-9]*) echo 'erro: T0 inválido' >&2; exit 1 ;; esac
-  TPOD="$(k3s kubectl -n simplimei exec deploy/backend -- date -u +%s)" || exit 1
-  case "$TPOD" in ''|*[!0-9]*) echo 'erro: TPOD inválido' >&2; exit 1 ;; esac
-  T1="$(date -u +%s)" || exit 1
-  case "$T1" in ''|*[!0-9]*) echo 'erro: T1 inválido' >&2; exit 1 ;; esac
-  { [ "$TPOD" -ge $((T0 - 2)) ] && [ "$TPOD" -le $((T1 + 2)) ]; } || { echo "erro: relógio do pod fora de [T0-2,T1+2] (T0=$T0 TPOD=$TPOD T1=$T1)" >&2; exit 1; }
+  gate_d_t0="$(date -u +%s)" || exit 1
+  case "$gate_d_t0" in ''|*[!0-9]*) echo 'erro: T0 inválido' >&2; exit 1 ;; esac
+  gate_d_tpod="$(k3s kubectl -n simplimei exec deploy/backend -- date -u +%s)" || exit 1
+  case "$gate_d_tpod" in ''|*[!0-9]*) echo 'erro: TPOD inválido' >&2; exit 1 ;; esac
+  gate_d_t1="$(date -u +%s)" || exit 1
+  case "$gate_d_t1" in ''|*[!0-9]*) echo 'erro: T1 inválido' >&2; exit 1 ;; esac
+  { [ "$gate_d_tpod" -ge $((10#$gate_d_t0 - 2)) ] && [ "$gate_d_tpod" -le $((10#$gate_d_t1 + 2)) ]; } || { echo "erro: relógio do pod fora de [T0-2,T1+2] (T0=$gate_d_t0 TPOD=$gate_d_tpod T1=$gate_d_t1)" >&2; exit 1; }
 
   # 4) TLS + endpoints: compara o par exato "http_code ssl_verify_result".
-  HEALTH_OUT="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health")" || exit 1
-  [ "$HEALTH_OUT" = "200 0" ] || { echo "erro: /api/health (ingress/TLS/liveness estática)='$HEALTH_OUT' (exigido '200 0')" >&2; exit 1; }
-  HEALTH_DB_OUT="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health/db")" || exit 1
-  [ "$HEALTH_DB_OUT" = "200 0" ] || { echo "erro: /api/health/db (probe de DB)='$HEALTH_DB_OUT' (exigido '200 0')" >&2; exit 1; }
-  printf 'NTPSynchronized=%s offset=%sµs health=%s db=%s\n' "$NTP_SYNC" "$OFFSET_US" "$HEALTH_OUT" "$HEALTH_DB_OUT"
+  gate_d_health_out="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health")" || exit 1
+  [ "$gate_d_health_out" = "200 0" ] || { echo "erro: /api/health (ingress/TLS/liveness estática)='$gate_d_health_out' (exigido '200 0')" >&2; exit 1; }
+  gate_d_health_db_out="$(curl -qsS --max-time 10 --cacert '<root-ca>' -o /dev/null -w '%{http_code} %{ssl_verify_result}' "https://<HOST>/api/health/db")" || exit 1
+  [ "$gate_d_health_db_out" = "200 0" ] || { echo "erro: /api/health/db (probe de DB)='$gate_d_health_db_out' (exigido '200 0')" >&2; exit 1; }
+  printf 'NTPSynchronized=%s offset=%sµs health=%s db=%s\n' "$gate_d_ntp_sync" "$gate_d_offset_us" "$gate_d_health_out" "$gate_d_health_db_out"
+
+  unset -f is_signed_integer is_decimal_seconds gate_d_unit_to_us gate_d_parse_offset 2>/dev/null || true
+  unset gate_d_ntp_sync gate_d_timesync_raw gate_d_offset_value gate_d_chrony_raw gate_d_chrony_value gate_d_offset_us gate_d_t0 gate_d_tpod gate_d_t1 gate_d_health_out gate_d_health_db_out 2>/dev/null || true
   ```
 
-  DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou. O sandwich `date` host→pod é apenas **sanidade** (no single-node o pod compartilha o relógio do kernel do host); ele **não** prova sincronização NTP — a prova é `NTPSynchronized=yes` e o offset dentro de ±1 s.
+  DPoP valida `iat`/`exp`: NTP não sincronizado ou relógio divergente quebra a prova. Confirme também que o ensaio DPoP de (b) passou. O sandwich `date` host→pod é apenas **sanidade** (no single-node o pod compartilha o relógio do kernel do host); ele **não** prova sincronização NTP — a prova é `NTPSynchronized=yes` e o offset dentro de ±1 s. O `GET /api/health/db` só passa se a imagem **atualmente em execução** já servir essa rota: um `404` ali significa parar e conferir qual imagem está no ar (este gate não troca imagem).
 
 - [ ] **(d2) Capturar o token canário do usuário dedicado, antes do scale-to-0.** Faça o login DPoP real do usuário de smoke e guarde o token **somente em memória** e a chave privada apenas em arquivo temporário `0600` fora do Git. Este token será rejeitado pela V10 em (k). O canário reusa o helper de prova do smoke (`scripts/dpop-proof-raw.mjs`, §DPoP (I21)) apenas no caminho ensaiado em (b); não substitui a matriz de smoke.
 
