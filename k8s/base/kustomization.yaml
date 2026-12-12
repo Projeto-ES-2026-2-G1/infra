@@ -4,5 +4,7 @@ resources:
   - namespace.yaml
   - deployment.yaml
   - service.yaml
+  - frontend-deployment.yaml
+  - frontend-service.yaml
   - ingress.yaml
   - postgres.yaml
